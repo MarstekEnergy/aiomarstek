@@ -231,6 +231,147 @@ class MarstekManualSlot:
         return payload
 
 
+def _manual_cfg_int(value: object) -> int:
+    """Parse one numeric ``manual_cfg`` field, tolerating ``"2500.0"``."""
+    text = str(value).strip()
+    try:
+        return int(text)
+    except ValueError:
+        return int(float(text))
+
+
+def _manual_cfg_time(value: object) -> str | None:
+    """Normalize an ``hh:mm`` field to zero-padded 24-hour notation."""
+    try:
+        hours_text, minutes_text = str(value).split(":")
+        hours, minutes = int(hours_text), int(minutes_text)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+        return None
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _manual_cfg_enable(value: object) -> bool:
+    """Read an ``enable`` field, accepting bools, 0/1 and "0"/"1"."""
+    if isinstance(value, bool):
+        return value
+    try:
+        return _manual_cfg_int(value) != 0
+    except (ValueError, OverflowError):
+        return True
+
+
+def _manual_slot_from_mapping(data: Mapping[str, object]) -> MarstekManualSlot | None:
+    """Build one slot from a flat Rev 4.0-style ``manual_cfg`` object.
+
+    Rev 4.0 documented the readback as a single slot object with
+    ``time_num``/``start_time``/``end_time``/``week_set``/``power``/
+    ``enable`` fields; accepting that shape keeps a firmware which still
+    answers in it readable.
+    """
+    try:
+        time_num = _manual_cfg_int(data["time_num"])
+        week_set = _manual_cfg_int(data["week_set"])
+        power = _manual_cfg_int(data["power"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    start_time = _manual_cfg_time(data.get("start_time"))
+    end_time = _manual_cfg_time(data.get("end_time"))
+    if start_time is None or end_time is None:
+        return None
+    try:
+        return MarstekManualSlot(
+            time_num=time_num,
+            start_time=start_time,
+            end_time=end_time,
+            week_set=week_set & 0x7F,
+            power=power,
+            enable=_manual_cfg_enable(data.get("enable", 1)),
+        )
+    except ValueError:
+        return None
+
+
+def parse_manual_cfg(value: object) -> tuple[MarstekManualSlot, ...]:
+    """Parse the ES.GetMode ``manual_cfg`` readback into time slots.
+
+    ES.GetMode packs every Manual time slot into one string instead of
+    returning objects::
+
+        tim_<time_num>:<start h>|<start m>|<end h>|<end m>|<week_set>|<power>|<enable>
+
+    Slots are separated by whitespace, ``time_num`` lives in the ``tim_``
+    prefix, and the fields follow the SetMode ``manual_cfg`` table with each
+    ``hh:mm`` expanded into hour and minute. The Open API does not describe
+    this serialization; the order is derived from that field table and
+    confirmed by the reply example (``week_set`` is 127 and only the last
+    slot has ``enable`` 1). ``power`` stays signed: ``manual_set`` no longer
+    exists, so the sign is the only carrier of charge/discharge direction.
+
+    A ``dict`` is accepted as well, both the Rev 4.0 flat slot object and a
+    whole ES.GetMode result that carries those fields at the top level. A
+    result that still wraps the readback in ``manual_cfg`` is unwrapped
+    first.
+
+    Malformed entries are skipped so one unexpected token cannot hide the
+    remaining slots; duplicate ``time_num`` keeps the first occurrence.
+    """
+    if isinstance(value, Mapping):
+        if "manual_cfg" in value:
+            return parse_manual_cfg(value["manual_cfg"])
+        slot = _manual_slot_from_mapping(value)
+        return (slot,) if slot is not None else ()
+    if not isinstance(value, str):
+        return ()
+
+    slots: list[MarstekManualSlot] = []
+    seen: set[int] = set()
+    for token in value.split():
+        name, separator, payload = token.partition(":")
+        if not separator or not name.startswith("tim_"):
+            continue
+        prefix = name[len("tim_") :]
+        if not prefix.isdigit():
+            continue
+        time_num = int(prefix)
+        if time_num in seen or not 0 <= time_num <= MANUAL_SLOT_MAX:
+            continue
+        fields = payload.split("|")
+        if len(fields) != 7:
+            continue
+        try:
+            (
+                start_hour,
+                start_minute,
+                end_hour,
+                end_minute,
+                week_set,
+                power,
+                enable,
+            ) = (_manual_cfg_int(field) for field in fields)
+        except (ValueError, OverflowError):
+            continue
+        if not (0 <= start_hour <= 23 and 0 <= start_minute <= 59):
+            continue
+        if not (0 <= end_hour <= 23 and 0 <= end_minute <= 59):
+            continue
+        slots.append(
+            MarstekManualSlot(
+                time_num=time_num,
+                start_time=f"{start_hour:02d}:{start_minute:02d}",
+                end_time=f"{end_hour:02d}:{end_minute:02d}",
+                week_set=week_set & 0x7F,
+                power=power,
+                enable=enable != 0,
+            )
+        )
+        seen.add(time_num)
+
+    slots.sort(key=lambda slot: slot.time_num)
+    return tuple(slots)
+
+
 @dataclass(frozen=True, slots=True)
 class MarstekPassiveConfig:
     """Passive mode parameters for the ES.SetMode command."""
@@ -269,7 +410,14 @@ class MarstekModeConfig:
         elif self.mode == MODE_AI:
             config["ai_cfg"] = {"enable": 1}
         elif self.mode == MODE_MANUAL:
-            config["manual_cfg"] = [slot.to_payload() for slot in self.manual_slots]
+            # ES.SetMode takes one manual_cfg object per command, identified by
+            # its time_num; a schedule is written one slot at a time.
+            if len(self.manual_slots) != 1:
+                raise ValueError(
+                    "ES.SetMode carries one manual_cfg object per command; "
+                    "use set_es_mode_slot() for each slot of a schedule"
+                )
+            config["manual_cfg"] = self.manual_slots[0].to_payload()
         elif self.mode == MODE_PASSIVE and self.passive is not None:
             config["passive_cfg"] = {
                 "power": self.passive.power,
@@ -373,6 +521,18 @@ class MarstekDeviceStatus:
     wifi_dns: str | None = None
     # BLE.GetStatus fields
     ble_state: str | None = None
+    # Signed battery power straight from ES.GetStatus: positive while charging,
+    # negative while discharging. ``battery_power`` remains the unsigned
+    # magnitude for existing consumers; charts use this field for direction.
+    # Kept at the end so existing positional construction stays compatible.
+    bat_power: MarstekStatusNumber | None = None
+    # Manual-mode time slots reported by ES.GetMode. ``None`` means no Manual
+    # reply has been seen yet; ``()`` is a Manual reply that reported none.
+    # Kept after ``bat_power`` so positional construction stays compatible.
+    manual_slots: tuple[MarstekManualSlot, ...] | None = None
+    # Sys.GetInfo.max_charge_power: the charge power cap the device is set to,
+    # in watts. Set.MaxChargePower writes it; None on firmware that omits it.
+    max_charge_power: MarstekStatusNumber | None = None
 
     def with_es_mode_response(
         self, response: Mapping[str, object]
@@ -386,26 +546,44 @@ class MarstekDeviceStatus:
         single source of truth for the CT fields: this method deliberately
         ignores them, so an inapplicable or stale ES.GetMode copy can never
         overwrite an EM reading.
+
+        The Manual time slots (``manual_cfg``) are parsed with
+        :func:`parse_manual_cfg`. Only a Manual reply carries them, so a mode
+        reply without the field keeps the previous schedule instead of
+        clearing it; an explicit empty reply stores an empty tuple.
         """
         battery_soc = _response_number(response, "bat_soc", self.battery_soc)
         ongrid_power = _response_number(response, "ongrid_power", self.ongrid_power)
         offgrid_power = _response_number(response, "offgrid_power", self.offgrid_power)
         device_mode = _response_mode(response, "mode", self.device_mode)
 
-        battery_status = self.battery_status
-        if "ongrid_power" in response:
-            if ongrid_power is None:
-                battery_status = None
-            elif ongrid_power > 0:
-                battery_status = "selling"
-            elif ongrid_power < 0:
-                battery_status = "charging"
-            else:
-                battery_status = "idle"
+        manual_slots = self.manual_slots
+        if "manual_cfg" in response:
+            manual_slots = parse_manual_cfg(response["manual_cfg"])
+        elif "time_num" in response and "start_time" in response:
+            # Rev 4.0 readback: the slot fields sit at the top level.
+            manual_slots = parse_manual_cfg(response)
 
+        # ES.GetMode repeats ongrid_power, but that is the grid-tied reading:
+        # its positive sign means exporting, the opposite of bat_power's, and
+        # its magnitude is grid-side rather than battery-side. Once
+        # ES.GetStatus has reported bat_power, keep the direction and magnitude
+        # derived from it; only devices without bat_power fall back to the
+        # grid reading.
+        battery_status = self.battery_status
         battery_power = self.battery_power
-        if ongrid_power is not None:
-            battery_power = abs(ongrid_power)
+        if self.bat_power is None:
+            if "ongrid_power" in response:
+                if ongrid_power is None:
+                    battery_status = None
+                elif ongrid_power > 0:
+                    battery_status = "selling"
+                elif ongrid_power < 0:
+                    battery_status = "charging"
+                else:
+                    battery_status = "idle"
+            if ongrid_power is not None:
+                battery_power = abs(ongrid_power)
 
         return replace(
             self,
@@ -415,6 +593,7 @@ class MarstekDeviceStatus:
             battery_status=battery_status,
             ongrid_power=ongrid_power,
             offgrid_power=offgrid_power,
+            manual_slots=manual_slots,
         )
 
     def with_es_status_response(
@@ -424,7 +603,12 @@ class MarstekDeviceStatus:
         battery_soc = _response_number(response, "bat_soc", self.battery_soc)
         ongrid_power = _response_number(response, "ongrid_power", self.ongrid_power)
         offgrid_power = _response_number(response, "offgrid_power", self.offgrid_power)
-        bat_power = _response_number(response, "bat_power", None)
+        reported_bat_power = _response_number(response, "bat_power", None)
+        bat_power = (
+            reported_bat_power
+            if reported_bat_power is not None
+            else self.bat_power
+        )
         battery_capacity = _response_number(response, "bat_cap", self.battery_capacity)
         pv_power = _response_number(response, "pv_power", self.pv_power)
         # These are lifetime totals and never reset, so a lower reading is a
@@ -443,7 +627,21 @@ class MarstekDeviceStatus:
             response, "total_load_energy", self.total_load_energy
         )
         battery_status = self.battery_status
-        if "ongrid_power" in response:
+        if bat_power is not None:
+            # The dedicated battery reading carries direction, so it is the
+            # primary source for the status. Positive means charging, negative
+            # means discharging; a zero reading is idle. Holding the previous
+            # reading when a reply omits the field keeps the direction stable
+            # instead of flipping to the grid convention for one poll.
+            if bat_power > 0:
+                battery_status = "charging"
+            elif bat_power < 0:
+                battery_status = "selling"
+            else:
+                battery_status = "idle"
+        elif "ongrid_power" in response:
+            # Older devices only report grid-tied power; derive the direction
+            # from its sign as before.
             if ongrid_power is None:
                 battery_status = None
             elif ongrid_power > 0:
@@ -467,6 +665,7 @@ class MarstekDeviceStatus:
             self,
             battery_soc=battery_soc,
             battery_power=battery_power,
+            bat_power=bat_power,
             battery_status=battery_status,
             ongrid_power=ongrid_power,
             offgrid_power=offgrid_power,
@@ -571,6 +770,9 @@ class MarstekDeviceStatus:
             led=_response_bool(response, "led_state", self.led),
             power_version_code=_response_number(
                 response, "set_ver", self.power_version_code
+            ),
+            max_charge_power=_response_number(
+                response, "max_charge_power", self.max_charge_power
             ),
             ems_version=_response_number(response, "ems_app_ver", self.ems_version),
             boot_version=_response_number(response, "boot_ver", self.boot_version),

@@ -27,6 +27,7 @@ from .command_builder import (
     set_es_mode,
     set_es_mode_slot,
     set_led,
+    set_max_charge_power,
     set_power_version,
 )
 from .command_builder import (
@@ -1572,6 +1573,31 @@ class MarstekUDPClient:
             )
         await self._async_send_set_command(
             set_power_version(version), device_ip, "Set.Ver", port=port, timeout=timeout
+        )
+
+    async def set_max_charge_power(
+        self,
+        device_ip: str,
+        power: int,
+        *,
+        port: int | None = None,
+        timeout: float = 5.0,
+    ) -> None:
+        """Set the maximum battery charge power via Set.MaxChargePower.
+
+        The Open API documents only ``power`` in watts (example: 2500) and
+        reports the current value as ``Sys.GetInfo.max_charge_power``; it
+        defines no enumerated set, so the device is left to reject a figure it
+        does not support.
+        """
+        if power <= 0:
+            raise ValueError(f"max charge power must be positive, got {power}")
+        await self._async_send_set_command(
+            set_max_charge_power(power),
+            device_ip,
+            "Set.MaxChargePower",
+            port=port,
+            timeout=timeout,
         )
 
     async def factory_reset(

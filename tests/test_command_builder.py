@@ -20,6 +20,7 @@ from aiomarstek.const import (
     CMD_ES_MODE,
     CMD_ES_SET_MODE,
     CMD_ES_STATUS,
+    CMD_MAX_CHARGE_POWER,
     CMD_PV_GET_STATUS,
     CMD_SYS_INFO,
     CMD_SYS_REBOOT,
@@ -102,6 +103,14 @@ def test_get_sys_info() -> None:
     assert command["params"] == {"id": 4}
 
 
+def test_set_max_charge_power_watts() -> None:
+    """Set.MaxChargePower takes the charge-power cap in watts."""
+    command_builder.reset_request_id()
+    command = _parse(command_builder.set_max_charge_power(2500, 3))
+    assert command["method"] == CMD_MAX_CHARGE_POWER
+    assert command["params"] == {"id": 3, "power": 2500}
+
+
 def test_get_errors() -> None:
     """Err.Get queries the device's error codes."""
     command_builder.reset_request_id()
@@ -158,12 +167,11 @@ def test_set_es_mode_non_manual_payload() -> None:
     assert "manual_cfg" not in config
 
 
-def test_set_es_mode_manual_emits_array_cfg() -> None:
-    """set_es_mode for Manual emits manual_cfg as an array (bulk form).
+def test_set_es_mode_manual_emits_single_object() -> None:
+    """set_es_mode for Manual emits manual_cfg as the documented object.
 
-    This is the legacy/bulk shape; the documented per-slot form is a single
-    object (see test_set_es_mode_slot_emits_single_object). Documented so a
-    future change to the shape is caught.
+    The readback packs all slots into one string, but ES.SetMode takes one
+    slot object per command, identified by ``time_num``.
     """
     command_builder.reset_request_id()
     slot = MarstekManualSlot(
@@ -172,7 +180,6 @@ def test_set_es_mode_manual_emits_array_cfg() -> None:
         end_time="06:00",
         week_set=127,
         power=800,
-        manual_set=1,
     )
     command = _parse(
         command_builder.set_es_mode(
@@ -180,8 +187,27 @@ def test_set_es_mode_manual_emits_array_cfg() -> None:
         )
     )
     manual_cfg = command["params"]["config"]["manual_cfg"]
-    assert isinstance(manual_cfg, list)
-    assert len(manual_cfg) == 1
+    assert isinstance(manual_cfg, dict)
+    assert manual_cfg["time_num"] == 0
+    assert manual_cfg["power"] == 800
+
+
+def test_set_es_mode_manual_rejects_a_schedule() -> None:
+    """A multi-slot schedule is written one ES.SetMode per slot, not as one."""
+    slots = [
+        MarstekManualSlot(
+            time_num=index,
+            start_time="00:00",
+            end_time="06:00",
+            week_set=127,
+            power=800,
+        )
+        for index in (0, 1)
+    ]
+    with pytest.raises(ValueError, match="one manual_cfg object per command"):
+        command_builder.set_es_mode(
+            MarstekModeConfig(mode=MODE_MANUAL, manual_slots=slots)
+        )
 
 
 def test_set_es_mode_slot_emits_single_object() -> None:

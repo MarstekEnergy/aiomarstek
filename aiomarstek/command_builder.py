@@ -19,6 +19,7 @@ from .const import (
     CMD_ES_STATUS,
     CMD_FACTORY_RESET,
     CMD_LED_CTRL,
+    CMD_MAX_CHARGE_POWER,
     CMD_PV_GET_STATUS,
     CMD_SET_VER,
     CMD_SYS_INFO,
@@ -146,13 +147,11 @@ def reboot(target: str = "ems", device_id: int = 0) -> str:
 def set_es_mode(config: MarstekModeConfig, device_id: int = 0) -> str:
     """Build an ES.SetMode command for the given mode config.
 
-    For non-Manual modes this is the command to send. For Manual mode this
-    emits ``manual_cfg`` as an *array* of slots (a bulk form); the Open API
-    (Rev3.1.2) documents ``manual_cfg`` as a single slot object identified by
-    ``time_num``, so per-slot setting should use :func:`set_es_mode_slot`
-    instead -- which :meth:`MarstekUDPClient.set_device_mode` does, sending
-    one ES.SetMode per slot. Use this builder for Manual only if the firmware
-    is known to accept the array form.
+    For non-Manual modes this is the command to send. The Open API documents
+    ``manual_cfg`` as a single slot object identified by ``time_num``, so a
+    Manual config must hold exactly one slot here; a full schedule is sent
+    one ES.SetMode per slot via :func:`set_es_mode_slot` (which
+    :meth:`MarstekUDPClient.set_device_mode` does).
     """
     return build_command(
         CMD_ES_SET_MODE, {"id": device_id, "config": config.to_payload()}
@@ -199,6 +198,11 @@ def set_led(on: bool, device_id: int = 0) -> str:
 def set_power_version(version: int, device_id: int = 0) -> str:
     """Set charge and discharge power version command, in watts."""
     return build_command(CMD_SET_VER, {"id": device_id, "version": version})
+
+
+def set_max_charge_power(power: int, device_id: int = 0) -> str:
+    """Set the maximum battery charge power command, in watts."""
+    return build_command(CMD_MAX_CHARGE_POWER, {"id": device_id, "power": power})
 
 
 def factory_reset(keep_accumulated_data: bool = False, device_id: int = 0) -> str:

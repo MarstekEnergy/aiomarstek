@@ -24,6 +24,7 @@ from .command_builder import (
     set_es_mode,
     set_es_mode_slot,
     set_led,
+    set_max_charge_power,
     set_power_version,
 )
 from .const import (
@@ -40,6 +41,7 @@ from .const import (
     CMD_ES_STATUS,
     CMD_FACTORY_RESET,
     CMD_LED_CTRL,
+    CMD_MAX_CHARGE_POWER,
     CMD_PV_GET_STATUS,
     CMD_SET_VER,
     CMD_SYS_INFO,
@@ -88,6 +90,7 @@ from .models import (
     MarstekStatusNumber,
     MarstekStatusValue,
     hold_glitches,
+    parse_manual_cfg,
 )
 from .udp_client import (
     MarstekNoResponse,
@@ -109,6 +112,7 @@ __all__ = [
     "CMD_ES_STATUS",
     "CMD_FACTORY_RESET",
     "CMD_LED_CTRL",
+    "CMD_MAX_CHARGE_POWER",
     "CMD_PV_GET_STATUS",
     "CMD_SET_VER",
     "CMD_SYS_INFO",
@@ -172,6 +176,7 @@ __all__ = [
     "get_sys_info",
     "get_wifi_status",
     "hold_glitches",
+    "parse_manual_cfg",
     "reboot",
     "reset_request_id",
     "set_ble_adv",
@@ -179,5 +184,6 @@ __all__ = [
     "set_es_mode",
     "set_es_mode_slot",
     "set_led",
+    "set_max_charge_power",
     "set_power_version",
 ]

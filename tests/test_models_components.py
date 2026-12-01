@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import pytest
 
-from aiomarstek import MarstekDeviceStatus
+from aiomarstek import MarstekDeviceStatus, parse_manual_cfg
+
+# The manual_cfg readback captured from a VenusE 3-0 in Manual mode. The Open
+# API only shows this as an example; the field order comes from the SetMode
+# table (start hour/minute, end hour/minute, week_set, power, enable).
+MANUAL_CFG_CAPTURE = (
+    "tim_0:0|0|23|0|127|-2500|0 tim_1:0|0|23|0|127|2500|0 "
+    "tim_2:0|0|6|0|127|100|0 tim_3:0|0|6|0|127|-2500|0 "
+    "tim_4:1|59|23|45|127|2500|0 tim_5:5|59|19|59|127|2500|0 "
+    "tim_6:5|58|6|59|127|2500|0 tim_7:2|41|11|15|127|2500|0 "
+    "tim_8:18|51|23|29|127|2500|0 tim_9:15|30|20|30|127|2500|1 "
+)
 
 
 def test_es_status_parses_full_response() -> None:
@@ -30,6 +41,7 @@ def test_es_status_parses_full_response() -> None:
     assert status.ongrid_power == 100
     assert status.offgrid_power == 0
     assert status.battery_power == 50
+    assert status.bat_power == -50
     assert status.battery_status == "selling"
     assert status.total_grid_output_energy == 2548
     assert status.total_grid_input_energy == 3273
@@ -43,12 +55,50 @@ def test_es_status_prefers_dedicated_battery_power() -> None:
     assert status.battery_power == 300
 
 
+def test_es_status_uses_bat_power_direction() -> None:
+    """The signed battery reading wins over grid power for charge direction."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_status_response(
+        {"ongrid_power": -100, "bat_power": 300}
+    )
+    assert status.battery_power == 300
+    assert status.bat_power == 300
+    assert status.battery_status == "charging"
+
+
 def test_es_status_derives_battery_power_without_bat_power() -> None:
     """Older devices only report ongrid_power; battery power is derived."""
     status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_status_response(
         {"ongrid_power": -100}
     )
     assert status.battery_power == 100
+    assert status.bat_power is None
+    assert status.battery_status == "charging"
+
+
+def test_es_mode_keeps_bat_power_direction_and_magnitude() -> None:
+    """ES.GetMode must not overwrite the direction bat_power already gave.
+
+    The mode reply repeats ongrid_power, whose positive sign means exporting.
+    Re-deriving from it would flip "charging" to "selling" and replace the
+    battery-side magnitude with the grid-side one.
+    """
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_status_response(
+        {"ongrid_power": -100, "bat_power": 300}
+    )
+    carried = status.with_es_mode_response({"mode": "Manual", "ongrid_power": -100})
+    assert carried.bat_power == 300
+    assert carried.battery_power == 300
+    assert carried.battery_status == "charging"
+
+
+def test_es_mode_falls_back_to_ongrid_without_bat_power() -> None:
+    """Devices without bat_power still derive direction from ongrid_power."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_mode_response(
+        {"mode": "Auto", "ongrid_power": 100}
+    )
+    assert status.bat_power is None
+    assert status.battery_power == 100
+    assert status.battery_status == "selling"
 
 
 def test_es_mode_ignores_ct_fields() -> None:
@@ -172,6 +222,22 @@ def test_sys_info_maps_power_version_code_to_watts() -> None:
         {"id": 0, "set_ver": 2}
     )
     assert unknown.power_version is None
+
+
+def test_sys_info_parses_max_charge_power() -> None:
+    """max_charge_power is reported in watts and kept as-is."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_sys_info_response(
+        {"id": 0, "set_ver": 2, "max_charge_power": 800}
+    )
+    assert status.max_charge_power == 800
+
+
+def test_sys_info_keeps_max_charge_power_when_omitted() -> None:
+    """Firmware without the field does not clear the last reading."""
+    status = MarstekDeviceStatus(
+        device_ip="192.168.1.10", max_charge_power=800
+    ).with_sys_info_response({"id": 0})
+    assert status.max_charge_power == 800
 
 
 def test_sys_info_parses_firmware_versions() -> None:
@@ -412,3 +478,132 @@ def test_hold_glitches_protects_ct_energy() -> None:
     # The drop is held; the rise is accepted.
     assert held.ct_input_energy == 308632.0
     assert held.ct_output_energy == 448752.0
+
+
+def test_parse_manual_cfg_reads_every_slot() -> None:
+    """The packed readback yields one slot per tim_N, in time_num order."""
+    slots = parse_manual_cfg(MANUAL_CFG_CAPTURE)
+    assert len(slots) == 10
+    assert [slot.time_num for slot in slots] == list(range(10))
+
+    first = slots[0]
+    assert first.start_time == "00:00"
+    assert first.end_time == "23:00"
+    assert first.week_set == 127
+    assert first.power == -2500
+    assert first.enable is False
+
+    last = slots[9]
+    assert last.start_time == "15:30"
+    assert last.end_time == "20:30"
+    assert last.power == 2500
+    assert last.enable is True
+
+
+def test_parse_manual_cfg_skips_unusable_entries() -> None:
+    """Malformed tokens are dropped without hiding the valid ones."""
+    slots = parse_manual_cfg(
+        "junk tim_x:1|2 tim_11:0|0|1|0|127|100|1 "
+        "tim_0:0|0|23|0|127 tim_2:25|0|1|0|127|100|1 "
+        "tim_3:0|0|1|0|255|-100|1"
+    )
+    assert len(slots) == 1
+    assert slots[0].time_num == 3
+    # The high bit is not part of the weekday mask.
+    assert slots[0].week_set == 127
+    assert slots[0].power == -100
+
+
+def test_parse_manual_cfg_keeps_first_duplicate() -> None:
+    """A repeated time_num keeps the first entry, like the device's own list."""
+    slots = parse_manual_cfg(
+        "tim_1:0|0|6|0|127|-100|1 tim_1:0|0|7|0|127|-200|0"
+    )
+    assert len(slots) == 1
+    assert slots[0].power == -100
+    assert slots[0].end_time == "06:00"
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", 0, [], {}])
+def test_parse_manual_cfg_accepts_empty_input(value: object) -> None:
+    """A missing, empty or wrong-typed readback reports no slots."""
+    assert parse_manual_cfg(value) == ()
+
+
+def test_parse_manual_cfg_accepts_fractional_power() -> None:
+    """A firmware that serializes power as a float is still readable."""
+    slots = parse_manual_cfg("tim_0:8|5|9|45|1|-2500.0|1")
+    assert slots[0].start_time == "08:05"
+    assert slots[0].end_time == "09:45"
+    assert slots[0].week_set == 1
+    assert slots[0].power == -2500
+
+
+def test_parse_manual_cfg_accepts_flat_object_and_wrapper() -> None:
+    """Rev 4.0's flat slot object and a wrapped reply are both readable."""
+    flat = parse_manual_cfg(
+        {
+            "time_num": 2,
+            "start_time": "08:30",
+            "end_time": "20:30",
+            "week_set": 127,
+            "power": 100,
+            "enable": 1,
+        }
+    )
+    assert len(flat) == 1
+    assert flat[0].time_num == 2
+    assert flat[0].start_time == "08:30"
+    assert flat[0].enable is True
+
+    wrapped = parse_manual_cfg({"manual_cfg": MANUAL_CFG_CAPTURE})
+    assert len(wrapped) == 10
+
+
+def test_es_mode_parses_manual_cfg() -> None:
+    """ES.GetMode's manual_cfg reaches the status as parsed slots."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_mode_response(
+        {"id": 0, "mode": "Manual", "manual_cfg": MANUAL_CFG_CAPTURE}
+    )
+    assert status.device_mode == "manual"
+    assert status.manual_slots is not None
+    assert len(status.manual_slots) == 10
+    assert status.manual_slots[9].power == 2500
+
+
+def test_es_mode_parses_flat_slot_readback() -> None:
+    """A firmware answering with the Rev 4.0 flat object is still readable."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_mode_response(
+        {
+            "id": 0,
+            "mode": "Manual",
+            "time_num": 1,
+            "start_time": "08:30",
+            "end_time": "20:30",
+            "week_set": 127,
+            "power": 100,
+            "enable": 1,
+        }
+    )
+    assert status.manual_slots is not None
+    assert len(status.manual_slots) == 1
+    assert status.manual_slots[0].time_num == 1
+
+
+def test_es_mode_keeps_schedule_when_field_is_absent() -> None:
+    """Only a Manual reply carries the slots; other modes keep the readback."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_mode_response(
+        {"mode": "Manual", "manual_cfg": MANUAL_CFG_CAPTURE}
+    )
+    carried = status.with_es_mode_response({"mode": "Auto", "ongrid_power": 100})
+    assert carried.device_mode == "auto"
+    assert carried.manual_slots == status.manual_slots
+
+
+def test_es_mode_empty_manual_cfg_clears_the_schedule() -> None:
+    """An explicit empty readback is different from a missing field."""
+    status = MarstekDeviceStatus(device_ip="192.168.1.10").with_es_mode_response(
+        {"mode": "Manual", "manual_cfg": MANUAL_CFG_CAPTURE}
+    )
+    cleared = status.with_es_mode_response({"mode": "Manual", "manual_cfg": ""})
+    assert cleared.manual_slots == ()

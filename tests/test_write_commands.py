@@ -361,6 +361,33 @@ async def test_set_power_version_validates_value() -> None:
         await client.set_power_version("192.168.1.10", 1000)
 
 
+async def test_set_max_charge_power_sends_watts(
+    recording_client: tuple[MarstekUDPClient, list[dict[str, Any]]],
+) -> None:
+    """Set.MaxChargePower sends the watt figure in its params."""
+    client, sent = recording_client
+
+    await client.set_max_charge_power("192.168.1.10", 2500)
+
+    assert sent[0]["method"] == "Set.MaxChargePower"
+    assert sent[0]["params"]["power"] == 2500
+
+
+async def test_set_max_charge_power_rejects_non_positive() -> None:
+    """A zero or negative cap is rejected before any request is sent."""
+    client = MarstekUDPClient()
+
+    async def fail(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("no request should be sent")
+
+    client._async_send_set_command = fail  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError):
+        await client.set_max_charge_power("192.168.1.10", 0)
+    with pytest.raises(ValueError):
+        await client.set_max_charge_power("192.168.1.10", -100)
+
+
 async def test_set_ble_adv_maps_lock_enable(
     recording_client: tuple[MarstekUDPClient, list[dict[str, Any]]],
 ) -> None:
