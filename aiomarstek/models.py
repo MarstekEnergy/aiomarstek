@@ -605,9 +605,7 @@ class MarstekDeviceStatus:
         offgrid_power = _response_number(response, "offgrid_power", self.offgrid_power)
         reported_bat_power = _response_number(response, "bat_power", None)
         bat_power = (
-            reported_bat_power
-            if reported_bat_power is not None
-            else self.bat_power
+            reported_bat_power if reported_bat_power is not None else self.bat_power
         )
         battery_capacity = _response_number(response, "bat_cap", self.battery_capacity)
         pv_power = _response_number(response, "pv_power", self.pv_power)

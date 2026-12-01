@@ -516,9 +516,7 @@ def test_parse_manual_cfg_skips_unusable_entries() -> None:
 
 def test_parse_manual_cfg_keeps_first_duplicate() -> None:
     """A repeated time_num keeps the first entry, like the device's own list."""
-    slots = parse_manual_cfg(
-        "tim_1:0|0|6|0|127|-100|1 tim_1:0|0|7|0|127|-200|0"
-    )
+    slots = parse_manual_cfg("tim_1:0|0|6|0|127|-100|1 tim_1:0|0|7|0|127|-200|0")
     assert len(slots) == 1
     assert slots[0].power == -100
     assert slots[0].end_time == "06:00"
