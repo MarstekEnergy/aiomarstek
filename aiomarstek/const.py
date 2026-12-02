@@ -26,6 +26,17 @@ CMD_SYS_INFO: Final = "Sys.GetInfo"
 CMD_SYS_REBOOT: Final = "Sys.Reboot"
 CMD_ERR_GET: Final = "Err.Get"
 CMD_ENERGY_DATA: Final = "Energy.GetData"
+CMD_TIME_GET: Final = "Time.Get"
+CMD_TIME_SET: Final = "Time.Set"
+
+# JSON-RPC error code a device returns for a method its firmware does not
+# implement. Time.Get / Time.Set were documented in Open API Rev 4.0, so older
+# firmware answers them this way instead of with a usable result.
+JSON_RPC_METHOD_NOT_FOUND: Final = -32601
+
+# Time.Get is a status query, so a clock read must not hold a poll round for
+# longer than one of the library's own status requests.
+CLOCK_READ_TIMEOUT: Final = 2.5
 
 # Set result values a device may report for a successful write. The Open API
 # document spells the boolean as "ture" in every example response, so string
@@ -44,6 +55,73 @@ POWER_VERSIONS: Final = (800, 1200, 1500, 2200, 2500)
 # (Venus A). Codes outside this table are firmware versions the Open API does
 # not document yet, so they map to nothing rather than to a guessed figure.
 POWER_VERSION_CODES: Final[dict[int, int]] = {0: 2500, 1: 800, 3: 2200, 5: 1500}
+
+# All device type strings the firmware may report for a supported model.
+# The local API example returns "VenusC"; older firmware uses the VNS* codes.
+SUPPORTED_DEVICE_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        # Venus E / Venus E 3.0
+        "VNSE3-0",
+        "VenusE",
+        "VenusE 3.0",
+        "Venus E 3.0",
+        "Venus E",
+        # Venus A
+        "VNSA-0",
+        "VenusA",
+        "Venus A",
+        # Venus D
+        "VNSD-0",
+        "VenusD",
+        "Venus D",
+        # Venus C and Venus E mini are intentionally excluded: their feature
+        # sets differ from the supported models (the C series power versions
+        # are unconfirmed) and they will be added once verified on real
+        # hardware.
+    }
+)
+
+# Only Venus A and Venus D have DC PV inputs; other models never report PV.
+PV_DEVICE_TYPES: Final[frozenset[str]] = frozenset(
+    {"VNSA-0", "VNSD-0", "VenusA", "VenusD", "Venus A", "Venus D"}
+)
+
+# Charge power caps exposed by Set.MaxChargePower, in watts. The Open API
+# documents only the ``power`` field and no option set, so this offers the two
+# figures the Marstek app uses (baseline and maximum). The list is not narrowed
+# per model: a device that does not support 2500 W rejects the write.
+MAX_CHARGE_POWER_OPTIONS: Final = (800, 2500)
+
+# Per-model power versions documented for Set.Ver:
+#   1200 / 1500 W -> Venus A
+#   2200 W        -> Venus D
+#   2500 W        -> Venus E
+# 800 W is the documented baseline for all models. Models not listed here
+# accept the full option set and let the device reject unknown values.
+POWER_VERSIONS_BY_TYPE: Final[dict[str, tuple[int, ...]]] = {
+    "VNSA-0": (800, 1200, 1500),
+    "VenusA": (800, 1200, 1500),
+    "Venus A": (800, 1200, 1500),
+    "VNSD-0": (800, 2200),
+    "VenusD": (800, 2200),
+    "Venus D": (800, 2200),
+    "VNSE3-0": (800, 2500),
+    "VenusE": (800, 2500),
+    "VenusE 3.0": (800, 2500),
+    "Venus E 3.0": (800, 2500),
+    "Venus E": (800, 2500),
+}
+
+
+def power_versions_for(device_type: str) -> tuple[int, ...]:
+    """Return the documented power versions for a device type.
+
+    Unknown models get the full option set so callers are not blocked from a
+    documented value the table happens to omit; the device rejects values it
+    does not support.
+    """
+    return POWER_VERSIONS_BY_TYPE.get(device_type, POWER_VERSIONS)
+
 
 # Reboot targets documented for the Sys.Reboot command. Type 1 restarts the
 # EMS, which is the controller the local API talks to -- effectively a device
@@ -70,6 +148,15 @@ EXTRAS_INTERVAL: Final = 5
 # Assistant integration enables this gap via the client's ``min_request_gap``
 # option; the library default keeps it disabled.
 REQUEST_QUIET_GAP: Final = 2.5
+
+# Quiet time, in seconds, that a device needs after *any* exchange before it
+# will handle the next request. Measured on Venus A v150 and Venus E 3.0
+# v1517: a request sent 0.5 s after the previous reply is always lost (0/4 on
+# both), 0.8 s mostly works and 1.5 s always works. Unlike
+# :data:`REQUEST_QUIET_GAP` -- which the client applies between its own sends
+# -- this is the device-side floor a caller must respect when it serialises
+# requests from several call sites (poll, control write, clock read).
+DEVICE_QUIET_GAP: Final = 0.8
 
 # Minimum pause before sending a write command, in milliseconds. Some
 # Marstek devices drop a UDP request that arrives within milliseconds of

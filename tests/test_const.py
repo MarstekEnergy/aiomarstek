@@ -22,3 +22,50 @@ def test_command_methods() -> None:
     assert const.CMD_ES_STATUS == "ES.GetStatus"
     assert const.CMD_ES_MODE == "ES.GetMode"
     assert const.CMD_PV_GET_STATUS == "PV.GetStatus"
+
+
+def test_venusc_and_mini_are_not_supported() -> None:
+    """Venus C and Venus E mini are excluded until confirmed on real hardware."""
+    for excluded in (
+        "VenusC",
+        "Venus C",
+        "VNSEM-0",
+        "VenusEm",
+        "Venus E mini",
+        "VenusEmini",
+    ):
+        assert excluded not in const.SUPPORTED_DEVICE_TYPES, (
+            f"{excluded} must not be in the supported set yet"
+        )
+    # The supported set still covers Venus E / A / D.
+    assert "VNSE3-0" in const.SUPPORTED_DEVICE_TYPES
+    assert "VNSA-0" in const.SUPPORTED_DEVICE_TYPES
+    assert "VNSD-0" in const.SUPPORTED_DEVICE_TYPES
+
+
+def test_power_versions_for_venus_a() -> None:
+    """Venus A exposes the documented 800/1200/1500 W versions."""
+    versions = const.power_versions_for("VNSA-0")
+    assert versions == (800, 1200, 1500)
+    assert const.power_versions_for("VenusA") == (800, 1200, 1500)
+
+
+def test_power_versions_for_venus_d() -> None:
+    """Venus D exposes the documented 800/2200 W versions."""
+    assert const.power_versions_for("VNSD-0") == (800, 2200)
+
+
+def test_power_versions_for_venus_e() -> None:
+    """Venus E exposes the documented 800/2500 W versions."""
+    assert const.power_versions_for("VNSE3-0") == (800, 2500)
+
+
+def test_power_versions_for_unknown_model_falls_back() -> None:
+    """Unknown models get the full option set rather than an empty tuple."""
+    versions = const.power_versions_for("UnknownModel")
+    assert versions == const.POWER_VERSIONS
+
+
+def test_max_charge_power_options_are_fixed() -> None:
+    """Set.MaxChargePower offers the same two caps on every model."""
+    assert const.MAX_CHARGE_POWER_OPTIONS == (800, 2500)

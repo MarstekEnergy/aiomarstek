@@ -11,6 +11,7 @@ import pytest
 from aiomarstek import (
     WRITE_MAX_RETRIES,
     MarstekManualSlot,
+    MarstekMethodNotSupported,
     MarstekModeConfig,
     MarstekPassiveConfig,
     MarstekSetError,
@@ -331,6 +332,27 @@ async def test_set_commands_raise_on_missing_result(
 
     with pytest.raises(MarstekSetError):
         await client.set_bluetooth_advertising("192.168.1.10", True)
+
+
+async def test_set_command_reports_a_missing_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A -32601 reply to any write means the firmware lacks the command."""
+    client = MarstekUDPClient()
+
+    async def fake_send_request_with_polling_control(
+        message: str, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        return {"error": {"code": -32601, "message": "Method not found"}}
+
+    monkeypatch.setattr(
+        client,
+        "send_request_with_polling_control",
+        fake_send_request_with_polling_control,
+    )
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.set_led("192.168.1.10", True)
 
 
 async def test_set_dod_validates_range() -> None:

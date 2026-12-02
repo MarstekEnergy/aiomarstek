@@ -8,6 +8,7 @@ import logging
 import socket
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import suppress
+from datetime import datetime
 from typing import Any, Final
 
 from .command_builder import (
@@ -21,14 +22,17 @@ from .command_builder import (
     get_es_status,
     get_pv_status,
     get_sys_info,
+    get_time,
     get_wifi_status,
     set_ble_adv,
     set_dod,
+    set_es_manual_mode,
     set_es_mode,
     set_es_mode_slot,
     set_led,
     set_max_charge_power,
     set_power_version,
+    set_time,
 )
 from .command_builder import (
     factory_reset as factory_reset_command,
@@ -37,6 +41,7 @@ from .command_builder import (
     reboot as reboot_command,
 )
 from .const import (
+    CLOCK_READ_TIMEOUT,
     CMD_BATTERY_STATUS,
     CMD_BLE_STATUS,
     CMD_EM_STATUS,
@@ -48,12 +53,15 @@ from .const import (
     CMD_PV_GET_STATUS,
     CMD_SYS_INFO,
     CMD_SYS_REBOOT,
+    CMD_TIME_GET,
+    CMD_TIME_SET,
     CMD_WIFI_STATUS,
     DEFAULT_UDP_PORT,
     DISCOVERY_TIMEOUT,
     DOD_MAX,
     DOD_MIN,
     EXTRAS_INTERVAL,
+    JSON_RPC_METHOD_NOT_FOUND,
     LISTENER_STUCK_SILENCE,
     LISTENER_WATCHDOG_INTERVAL,
     POWER_VERSIONS,
@@ -119,6 +127,76 @@ class MarstekSetError(Exception):
         self.device_ip = device_ip
         self.method = method
         self.reason = reason
+
+
+class MarstekTimeError(Exception):
+    """The device answered a Time.* command with an unusable reply.
+
+    Distinct from a timeout (silence) and from "method not found" (firmware
+    too old): the device did respond, but the payload cannot be used as a
+    clock reading.
+    """
+
+
+class MarstekMethodNotSupported(Exception):
+    """The device firmware does not implement a documented command.
+
+    A device answers an unknown method with JSON-RPC "method not found"
+    (-32601). That is not a transient failure: Time.Get / Time.Set arrived in
+    Open API Rev 4.0, so older firmware will never answer them, and callers
+    should stop asking rather than retry.
+    """
+
+    def __init__(self, device_ip: str, method: str) -> None:
+        """Initialize the error with the failing command context."""
+        super().__init__(f"{method} is not supported by {device_ip}")
+        self.device_ip = device_ip
+        self.method = method
+
+
+def _raise_for_method_not_found(
+    response: Mapping[str, object], device_ip: str, method: str
+) -> None:
+    """Raise MarstekMethodNotSupported when the firmware lacks the method."""
+    error = response.get("error")
+    if isinstance(error, Mapping) and error.get("code") == JSON_RPC_METHOD_NOT_FOUND:
+        raise MarstekMethodNotSupported(device_ip, method)
+
+
+def _clock_field(result: Mapping[str, object], name: str) -> int:
+    """Read one numeric clock field, accepting a string spelling too.
+
+    The firmware sends numbers; a string spelling has been seen for other
+    numeric replies, so both are accepted and anything else is a bad reply.
+    """
+    value = result.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise MarstekTimeError(f"Time.Get field {name!r} is not a number: {value!r}")
+    try:
+        return int(value)
+    except ValueError as err:
+        raise MarstekTimeError(
+            f"Time.Get field {name!r} is not a number: {value!r}"
+        ) from err
+
+
+def _parse_device_time(result: Mapping[str, object]) -> datetime:
+    """Build a naive datetime from a Time.Get result.
+
+    The reply carries the wall clock the device schedules against, with no
+    timezone, so the result is a naive local datetime by design.
+    """
+    try:
+        return datetime(
+            year=_clock_field(result, "year"),
+            month=_clock_field(result, "month"),
+            day=_clock_field(result, "day"),
+            hour=_clock_field(result, "hour"),
+            minute=_clock_field(result, "minute"),
+            second=_clock_field(result, "second"),
+        )
+    except (TypeError, ValueError, OverflowError) as err:
+        raise MarstekTimeError(f"unusable Time.Get reply: {err}") from err
 
 
 class MarstekUDPClient:
@@ -1414,6 +1492,7 @@ class MarstekUDPClient:
                     device_ip, method, "the device did not respond"
                 ) from err
 
+            _raise_for_method_not_found(response, device_ip, method)
             result = response.get("result")
             if not isinstance(result, dict):
                 raise MarstekSetError(
@@ -1447,6 +1526,25 @@ class MarstekUDPClient:
             return
         await self._async_send_set_command(
             set_es_mode(config), device_ip, CMD_ES_SET_MODE, port=port, timeout=timeout
+        )
+
+    async def set_manual_mode(
+        self,
+        device_ip: str,
+        *,
+        port: int | None = None,
+        timeout: float = 5.0,
+    ) -> None:
+        """Switch to Manual without rewriting the stored schedule.
+
+        ES.SetMode accepts the mode alone: ``manual_cfg`` is optional, and
+        omitting it keeps whatever time slots the device already holds. This
+        is what selecting the Manual work mode means -- it must not touch
+        the user's schedule, so :meth:`set_device_mode` (which would require
+        slots for Manual) is not used here.
+        """
+        await self._async_send_set_command(
+            set_es_manual_mode(), device_ip, CMD_ES_SET_MODE, port=port, timeout=timeout
         )
 
     async def set_manual_schedule(
@@ -1598,6 +1696,60 @@ class MarstekUDPClient:
             "Set.MaxChargePower",
             port=port,
             timeout=timeout,
+        )
+
+    async def get_device_time(
+        self,
+        device_ip: str,
+        *,
+        port: int | None = None,
+        timeout: float = CLOCK_READ_TIMEOUT,
+    ) -> datetime:
+        """Read the device wall clock via Time.Get.
+
+        The reply carries the wall clock the device schedules against, with
+        no timezone field, so the result is a naive datetime by design.
+
+        Raises :class:`MarstekMethodNotSupported` when the firmware does not
+        implement the method (Time.Get arrived in Open API Rev 4.0),
+        :class:`MarstekTimeError` when the reply cannot be used as a clock
+        reading, and ``TimeoutError``/``OSError`` when the device stays
+        silent. A silent device is logged quietly: a clock read is a status
+        query and must not spam the log of a device that is otherwise
+        polling fine.
+        """
+        response = await self.send_request(
+            get_time(),
+            device_ip,
+            target_port=port,
+            timeout=timeout,
+            quiet_on_timeout=True,
+        )
+        _raise_for_method_not_found(response, device_ip, CMD_TIME_GET)
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise MarstekTimeError("Time.Get returned no result")
+        return _parse_device_time(result)
+
+    async def set_device_time(
+        self,
+        device_ip: str,
+        moment: datetime,
+        *,
+        port: int | None = None,
+        timeout: float = 5.0,
+    ) -> None:
+        """Write the device wall clock via Time.Set.
+
+        ``moment`` is the wall clock to store: the command has no timezone
+        field, so callers pass the local time the device should show, not an
+        aware datetime or UTC. The write is retried like the library's other
+        writes because a Marstek device drops an isolated datagram now and
+        then. A firmware without Time.Set answers with -32601, which raises
+        :class:`MarstekMethodNotSupported`.
+        """
+        await self._async_send_set_command(
+            set_time(moment), device_ip, CMD_TIME_SET, port=port, timeout=timeout
         )
 
     async def factory_reset(

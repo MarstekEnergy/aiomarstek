@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 
 from .const import (
@@ -24,6 +25,8 @@ from .const import (
     CMD_SET_VER,
     CMD_SYS_INFO,
     CMD_SYS_REBOOT,
+    CMD_TIME_GET,
+    CMD_TIME_SET,
     CMD_WIFI_STATUS,
     REBOOT_TARGETS,
 )
@@ -133,6 +136,11 @@ def get_energy_data(device_id: int = 0) -> str:
     return build_command(CMD_ENERGY_DATA, {"id": device_id})
 
 
+def get_time(device_id: int = 0) -> str:
+    """Get the device wall clock (year..second, no timezone)."""
+    return build_command(CMD_TIME_GET, {"id": device_id})
+
+
 def reboot(target: str = "ems", device_id: int = 0) -> str:
     """Build a Sys.Reboot command for the given target (ems, inv or bms)."""
     try:
@@ -174,6 +182,19 @@ def set_es_mode_slot(slot: MarstekManualSlot, device_id: int = 0) -> str:
     )
 
 
+def set_es_manual_mode(device_id: int = 0) -> str:
+    """Switch to Manual without rewriting the stored schedule.
+
+    ES.SetMode accepts the mode on its own: ``manual_cfg`` is optional, and
+    omitting it keeps whatever time slots the device already holds. This is
+    what selecting the Manual work mode means -- it must not touch the
+    user's schedule.
+    """
+    return build_command(
+        CMD_ES_SET_MODE, {"id": device_id, "config": {"mode": "Manual"}}
+    )
+
+
 def set_dod(value: int, device_id: int = 0) -> str:
     """Set discharge depth command (valid range 30-88)."""
     return build_command(CMD_DOD_SET, {"id": device_id, "value": value})
@@ -203,6 +224,27 @@ def set_power_version(version: int, device_id: int = 0) -> str:
 def set_max_charge_power(power: int, device_id: int = 0) -> str:
     """Set the maximum battery charge power command, in watts."""
     return build_command(CMD_MAX_CHARGE_POWER, {"id": device_id, "power": power})
+
+
+def set_time(moment: datetime, device_id: int = 0) -> str:
+    """Set the device wall clock (Time.Set).
+
+    ``moment`` is written field by field: the command has no timezone field,
+    so the device stores exactly these values and schedules against them.
+    Callers pass the local wall clock, not an aware or UTC datetime.
+    """
+    return build_command(
+        CMD_TIME_SET,
+        {
+            "id": device_id,
+            "year": moment.year,
+            "month": moment.month,
+            "day": moment.day,
+            "hour": moment.hour,
+            "minute": moment.minute,
+            "second": moment.second,
+        },
+    )
 
 
 def factory_reset(keep_accumulated_data: bool = False, device_id: int = 0) -> str:
