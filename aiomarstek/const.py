@@ -34,6 +34,12 @@ CMD_TIME_SET: Final = "Time.Set"
 # firmware answers them this way instead of with a usable result.
 JSON_RPC_METHOD_NOT_FOUND: Final = -32601
 
+# Custom status codes a device may put in ``error.data`` when the method is
+# missing: Open API Rev 4.0 documents 424 ("this function is not supported")
+# and 425 ("unknown method"). Both mean the same as -32601 for capability
+# purposes; every other code stays a transient or parameter error.
+METHOD_MISSING_STATUS_CODES: Final = frozenset({424, 425})
+
 # Time.Get is a status query, so a clock read must not hold a poll round for
 # longer than one of the library's own status requests.
 CLOCK_READ_TIMEOUT: Final = 2.5

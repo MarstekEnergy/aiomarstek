@@ -64,6 +64,7 @@ from .const import (
     JSON_RPC_METHOD_NOT_FOUND,
     LISTENER_STUCK_SILENCE,
     LISTENER_WATCHDOG_INTERVAL,
+    METHOD_MISSING_STATUS_CODES,
     POWER_VERSIONS,
     RECV_ERROR_REBIND_THRESHOLD,
     TRUTHY_SET_RESULTS,
@@ -154,12 +155,34 @@ class MarstekMethodNotSupported(Exception):
         self.method = method
 
 
+def _method_missing(response: Mapping[str, object]) -> bool:
+    """True when the reply says the device does not implement the method.
+
+    ``-32601`` is the JSON-RPC "method not found". Rev 4.0 firmware may answer
+    with the custom status code 424 ("this function is not supported") or 425
+    ("unknown method") in ``error.data`` instead. Silence, a parse error and
+    invalid params are never a capability verdict: they say nothing about
+    whether the firmware knows the method.
+    """
+    error = response.get("error")
+    if not isinstance(error, Mapping):
+        return False
+    if error.get("code") == JSON_RPC_METHOD_NOT_FOUND:
+        return True
+    data = error.get("data")
+    if isinstance(data, bool) or not isinstance(data, (int, str)):
+        return False
+    try:
+        return int(data) in METHOD_MISSING_STATUS_CODES
+    except ValueError:
+        return False
+
+
 def _raise_for_method_not_found(
     response: Mapping[str, object], device_ip: str, method: str
 ) -> None:
     """Raise MarstekMethodNotSupported when the firmware lacks the method."""
-    error = response.get("error")
-    if isinstance(error, Mapping) and error.get("code") == JSON_RPC_METHOD_NOT_FOUND:
+    if _method_missing(response):
         raise MarstekMethodNotSupported(device_ip, method)
 
 
@@ -294,6 +317,18 @@ class MarstekUDPClient:
     def is_pv_status_supported(self, device_ip: str) -> bool | None:
         """Return whether the device answers PV.GetStatus, or None if unknown."""
         return self._pv_status_supported.get(device_ip)
+
+    def unsupported_methods(self, device_ip: str) -> frozenset[str]:
+        """Return the commands this device answered with "method not found".
+
+        A verdict is only recorded from an explicit ``-32601``/424/425 reply;
+        silence and parameter errors leave the method out of the set. The
+        answer is deterministic for the firmware, so a listed method is not
+        asked again for the lifetime of the client -- callers use this to
+        decide which optional features the firmware implements instead of
+        guessing from a version number.
+        """
+        return frozenset(self._unsupported_methods.get(device_ip, ()))
 
     def _record_response(
         self, device_ip: str, method: str, result: dict[str, Any]
@@ -959,8 +994,26 @@ class MarstekUDPClient:
 
     def _mark_method_unsupported(self, device_ip: str, method: str) -> None:
         """Record that the device rejects the given method."""
-        self._unsupported_methods.setdefault(device_ip, set()).add(method)
+        methods = self._unsupported_methods.setdefault(device_ip, set())
+        if method in methods:
+            return
+        methods.add(method)
         _LOGGER.debug("Method %s not supported by %s", method, device_ip)
+
+    def _note_method_result(
+        self,
+        device_ip: str,
+        method: str,
+        response: Mapping[str, object],
+    ) -> None:
+        """Record a "method not found" reply from any request path.
+
+        Status queries, writes and Time.* all go through this, so the
+        unsupported set describes the firmware rather than just the poll
+        loop. Only an explicit reply counts; a timeout is not a verdict.
+        """
+        if _method_missing(response):
+            self._mark_method_unsupported(device_ip, method)
 
     async def _async_query_component(
         self,
@@ -989,9 +1042,7 @@ class MarstekUDPClient:
             return None
         result = response.get("result")
         if not isinstance(result, dict):
-            error = response.get("error")
-            if isinstance(error, dict) and error.get("code") == -32601:
-                self._mark_method_unsupported(device_ip, method)
+            self._note_method_result(device_ip, method, response)
             return None
         self._record_response(device_ip, method, result)
         return result
@@ -1211,9 +1262,9 @@ class MarstekUDPClient:
                 return
             pv_data = pv_status_result.get("result")
             if not isinstance(pv_data, dict):
-                error = pv_status_result.get("error")
-                if isinstance(error, dict) and error.get("code") == -32601:
+                if _method_missing(pv_status_result):
                     self._pv_status_supported[device_ip] = False
+                    self._mark_method_unsupported(device_ip, CMD_PV_GET_STATUS)
                 return
             self._pv_status_supported[device_ip] = True
             self._record_response(device_ip, CMD_PV_GET_STATUS, pv_data)
@@ -1492,6 +1543,7 @@ class MarstekUDPClient:
                     device_ip, method, "the device did not respond"
                 ) from err
 
+            self._note_method_result(device_ip, method, response)
             _raise_for_method_not_found(response, device_ip, method)
             result = response.get("result")
             if not isinstance(result, dict):
@@ -1725,6 +1777,7 @@ class MarstekUDPClient:
             timeout=timeout,
             quiet_on_timeout=True,
         )
+        self._note_method_result(device_ip, CMD_TIME_GET, response)
         _raise_for_method_not_found(response, device_ip, CMD_TIME_GET)
         result = response.get("result")
         if not isinstance(result, dict):
@@ -1825,6 +1878,8 @@ class MarstekUDPClient:
                 )
                 return
 
+        self._note_method_result(device_ip, CMD_SYS_REBOOT, response)
+        _raise_for_method_not_found(response, device_ip, CMD_SYS_REBOOT)
         result = response.get("result")
         if (
             not isinstance(result, dict)
