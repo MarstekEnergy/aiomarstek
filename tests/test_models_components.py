@@ -309,10 +309,10 @@ def test_energy_response_scales_to_wh() -> None:
     assert status.energy_total_discharge == 184000
 
 
-def test_documented_scales_reproduce_measured_counters() -> None:
-    """The Rev 4.0 reply scales match the measured same-instant readings.
+def test_reply_scales_reproduce_measured_counters() -> None:
+    """The reply scales match the measured same-instant readings.
 
-    The Rev 4.0 doc error report (HE-2) measured one instant on a VenusE 3.0:
+    One measured instant on a VenusE 3.0:
     Bat.GetStatus.bat_total_input_energy 213 (21.3 kWh), Energy.GetData
     .total_charge 297 (2.97 kWh), ES.GetStatus.total_grid_input_energy 2973
     (2.97 kWh) and EM.GetStatus.input_energy 2306800 (230.68 kWh).

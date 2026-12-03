@@ -56,13 +56,13 @@ ZERO_SOC_POLLS: Final = 3
 
 @dataclass(frozen=True, slots=True)
 class FieldUnit:
-    """Documented unit scale of one numeric reply field.
+    """Unit scale of one numeric reply field.
 
     ``api_field`` is the property name in the reply, which is not always the
     status field name (``battery_total_input_energy`` comes from
-    ``bat_total_input_energy``). ``api_unit`` is the scale printed in the
-    Rev 4.0 field table and ``factor`` converts the raw reply value to
-    ``unit``, the unit of the normalized ``MarstekDeviceStatus`` field.
+    ``bat_total_input_energy``). ``api_unit`` is the scale reported by the
+    reply and ``factor`` converts the raw reply value to ``unit``, the unit of
+    the normalized ``MarstekDeviceStatus`` field.
     """
 
     api_field: str
@@ -71,9 +71,8 @@ class FieldUnit:
     unit: str
 
 
-# Reply scales of the energy counters, from the "Marstek Device Local API"
-# Rev 4.0 field tables (Bat.GetStatus, ES.GetStatus, ES.GetMode, EM.GetStatus,
-# Energy.GetData), cross-checked against a VenusE 3.0.
+# Reply scales of the energy counters (Bat.GetStatus, ES.GetStatus, ES.GetMode,
+# EM.GetStatus, Energy.GetData).
 #
 # The scales are deliberately uneven, which is why they live in one table
 # instead of in prose: the same instant is reported as 0.01 kWh by
@@ -81,13 +80,11 @@ class FieldUnit:
 # counters and plain Wh by the grid/backup totals. Everything is normalized to
 # Wh so callers can add counters without knowing the source interface.
 #
-# Two fields need a note the Rev 4.0 text does not give:
-# * EM.GetStatus still prints "[Wh] (*0.1)" while ES.GetMode was corrected to
-#   "[0.1 Wh]". Both are read as 0.1 Wh: a measured raw 2306800 is 230.68 kWh,
-#   matching the same counter in ES.GetMode (see the Rev 4.0 doc error report,
-#   HE-2).
-# * backup_input_energy/backup_output_energy are documented as 0.001 kWh, i.e.
-#   Wh, so they are passed through unchanged.
+# Two details worth noting:
+# * EM.GetStatus CT counters are in 0.1 Wh: a measured raw 2306800 is 230.68
+#   kWh, matching the same counter in ES.GetMode (Auto and AI mode only).
+# * backup_input_energy/backup_output_energy are in 0.001 kWh, i.e. Wh, so they
+#   are passed through unchanged.
 #
 # The counters are also *not* the same quantity: Bat.GetStatus reports
 # battery-side throughput, whereas Energy.GetData reports grid-side energy --
