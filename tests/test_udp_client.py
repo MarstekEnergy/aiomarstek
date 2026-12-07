@@ -884,6 +884,74 @@ async def test_unicast_response_from_right_source_is_resolved(
     assert 42 not in client._pending_requests
 
 
+async def test_stats_count_matched_and_unmatched_replies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stats separate delivered replies from replies nobody waited for."""
+    client = MarstekUDPClient(verify_source_ip=True)
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+    client._pending_requests[42] = (future, "1.2.3.4")
+
+    await _drive_listen(
+        client,
+        [
+            (json.dumps({"id": 42, "result": {}}).encode(), ("1.2.3.4", 9)),
+            (json.dumps({"id": 43, "result": {}}).encode(), ("1.2.3.4", 9)),
+        ],
+        monkeypatch,
+    )
+
+    assert client.get_stats("1.2.3.4") == {
+        "received": 2,
+        "matched": 1,
+        "unmatched": 1,
+        "id_mismatch": 0,
+        "last_sent_id": None,
+        "last_echoed_id": None,
+    }
+    # A device that never talked still reports zeroes rather than raising.
+    assert client.get_stats("5.6.7.8")["received"] == 0
+
+
+async def test_stats_flag_reply_echoing_the_low_16_bits(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A truncated id echo is counted as a protocol mismatch, not silence.
+
+    Firmware that echoes ``sent_id & 0xFFFF`` answers request 68949 with id
+    3413, which matches no waiter. The stats must expose that pair so a
+    caller can conclude the reply arrived and was dropped on our side.
+    """
+    client = MarstekUDPClient(verify_source_ip=True)
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+    client._pending_requests[68949] = (future, "1.2.3.4")
+    client._last_sent_request_id["1.2.3.4"] = 68949
+
+    await _drive_listen(
+        client,
+        [
+            (json.dumps({"id": 3413, "result": {}}).encode(), ("1.2.3.4", 9)),
+            (json.dumps({"id": 3413, "result": {}}).encode(), ("1.2.3.4", 9)),
+        ],
+        monkeypatch,
+    )
+
+    stats = client.get_stats("1.2.3.4")
+    assert stats["received"] == 2
+    assert stats["matched"] == 0
+    assert stats["unmatched"] == 2
+    assert stats["id_mismatch"] == 2
+    assert (stats["last_sent_id"], stats["last_echoed_id"]) == (68949, 3413)
+    assert not future.done()
+    # The first mismatch is loud; the rest of the episode is debug only.
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "low 16 bits" in warnings[0].getMessage()
+
+
 async def test_get_device_status_raises_when_polling_paused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

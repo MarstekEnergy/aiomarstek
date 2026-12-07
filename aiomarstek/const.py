@@ -164,6 +164,17 @@ REQUEST_QUIET_GAP: Final = 2.5
 # requests from several call sites (poll, control write, clock read).
 DEVICE_QUIET_GAP: Final = 0.8
 
+# Highest JSON-RPC id a device can echo back. The firmware stores the id in a
+# 16-bit field: a request carrying {"id": 68951} is answered with
+# {"id": 3415}, the request id modulo 65536, with the result payload intact
+# (captured on Venus E 3.0 v1517 and Venus A v150). The client matches a reply
+# to its waiter by id, so an id above this limit makes every reply look
+# unsolicited and be dropped -- the device appears silent while it answers.
+# Request ids therefore wrap inside 1..65535; the encoder is a single counter
+# and there are never more than a handful of requests in flight, so wrapping
+# cannot collide with a live id.
+REQUEST_ID_LIMIT: Final = 65535
+
 # Minimum pause before sending a write command, in milliseconds. Some
 # Marstek devices drop a UDP request that arrives within milliseconds of
 # the previous response, so a write issued right after an in-flight poll

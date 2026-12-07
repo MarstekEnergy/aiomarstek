@@ -24,6 +24,7 @@ from aiomarstek.const import (
     CMD_PV_GET_STATUS,
     CMD_SYS_INFO,
     CMD_SYS_REBOOT,
+    REQUEST_ID_LIMIT,
 )
 
 
@@ -39,6 +40,28 @@ def test_build_command_increments_request_id() -> None:
     second = _parse(command_builder.build_command("Test.Method"))
     assert first["id"] == 1
     assert second["id"] == 2
+
+
+def test_request_id_wraps_at_the_16_bit_firmware_limit() -> None:
+    """Ids must stay inside the range a device can echo back.
+
+    The firmware stores the id in 16 bits and answers {"id": 68951} with
+    {"id": 3415}; the client drops a reply whose id it is not waiting for, so
+    an id past the limit makes every answer look unsolicited.
+    """
+    command_builder.reset_request_id()
+    command_builder._request_id = REQUEST_ID_LIMIT - 1
+
+    assert command_builder.get_next_request_id() == REQUEST_ID_LIMIT
+    assert command_builder.get_next_request_id() == 1
+    assert command_builder.get_next_request_id() == 2
+
+
+def test_build_command_wraps_a_counter_that_already_overflowed() -> None:
+    """A long-running install that crossed the limit recovers on the next id."""
+    command_builder._request_id = REQUEST_ID_LIMIT + 100
+
+    assert _parse(command_builder.build_command("Test.Method"))["id"] == 101
 
 
 def test_build_command_structure() -> None:

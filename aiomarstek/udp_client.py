@@ -276,6 +276,14 @@ class MarstekUDPClient:
         self._socket: socket.socket | None = None
         self._pending_requests: dict[int, tuple[asyncio.Future, str]] = {}
         self._broadcast_responses: dict[int, list[dict[str, Any]]] = {}
+        # Reply accounting per device, plus the id last sent to it. A
+        # firmware that echoes only the low 16 bits of a request id answers
+        # a request above 65535 with an id nobody is waiting for; counting
+        # those replies (and keeping the id pair) lets callers tell
+        # "device offline" apart from "reply arrived but was dropped".
+        self._last_sent_request_id: dict[str, int] = {}
+        self._response_stats: dict[str, dict[str, Any]] = {}
+        self._id_mismatch_warned: set[str] = set()
         self._listen_task: asyncio.Task | None = None
         # Watchdog that ensures the listener stays alive and drains the
         # socket. A dead or stuck listener leaves sends working but replies
@@ -313,6 +321,32 @@ class MarstekUDPClient:
     def get_last_results(self, device_ip: str) -> dict[str, dict[str, Any]]:
         """Return the latest raw result of each status request, by method."""
         return dict(self._last_results.get(device_ip, {}))
+
+    def get_stats(self, device_ip: str) -> dict[str, Any]:
+        """Return reply accounting for one device since this client started.
+
+        ``received`` counts every datagram from the device that parsed as
+        JSON, ``matched`` those delivered to a waiting request and
+        ``unmatched`` the rest. ``id_mismatch`` counts replies dropped
+        because the echoed id equals ``sent_id & 0xFFFF`` for a request id
+        above 65535 -- a firmware that truncates the echo. ``last_sent_id``
+        and ``last_echoed_id`` hold that pair for diagnostics.
+
+        Counters live on the client instance, so a client rebuilt after a
+        socket rebind starts from zero and the numbers always describe the
+        current instance.
+        """
+        stats = self._response_stats.get(device_ip)
+        if stats is None:
+            return {
+                "received": 0,
+                "matched": 0,
+                "unmatched": 0,
+                "id_mismatch": 0,
+                "last_sent_id": None,
+                "last_echoed_id": None,
+            }
+        return dict(stats)
 
     def is_pv_status_supported(self, device_ip: str) -> bool | None:
         """Return whether the device answers PV.GetStatus, or None if unknown."""
@@ -468,6 +502,8 @@ class MarstekUDPClient:
         loop = asyncio.get_running_loop()
         future = loop.create_future()
         self._pending_requests[request_id] = (future, target_ip)
+        if isinstance(request_id, int):
+            self._last_sent_request_id[target_ip] = request_id
 
         try:
             if not self._listen_task or self._listen_task.done():
@@ -610,10 +646,25 @@ class MarstekUDPClient:
         # quiet-gap logic spaces the next request to it accordingly.
         self._last_response_at[addr[0]] = asyncio.get_running_loop().time()
 
+        stats = self._response_stats.setdefault(
+            addr[0],
+            {
+                "received": 0,
+                "matched": 0,
+                "unmatched": 0,
+                "id_mismatch": 0,
+                "last_sent_id": None,
+                "last_echoed_id": None,
+            },
+        )
+        stats["received"] += 1
+        matched = False
+
         # Only keep responses someone is waiting for; anything else is
         # dropped so unsolicited or late packets cannot accumulate.
         if request_id and request_id in self._broadcast_responses:
             self._broadcast_responses[request_id].append(response)
+            matched = True
         elif request_id and request_id in self._pending_requests:
             future, expected_source = self._pending_requests[request_id]
             # A unicast response must come from the device we asked; a
@@ -630,10 +681,11 @@ class MarstekUDPClient:
                     addr[1],
                     expected_source,
                 )
-                return
-            self._pending_requests.pop(request_id)
-            if not future.done():
-                future.set_result(response)
+            else:
+                self._pending_requests.pop(request_id)
+                if not future.done():
+                    future.set_result(response)
+                matched = True
         elif (
             request_id == 0
             and isinstance(response, dict)
@@ -666,6 +718,56 @@ class MarstekUDPClient:
                 future, _src = self._pending_requests.pop(rid)
                 if not future.done():
                     future.set_result(response)
+                matched = True
+
+        if matched:
+            stats["matched"] += 1
+            self._id_mismatch_warned.discard(addr[0])
+        else:
+            stats["unmatched"] += 1
+            self._note_id_mismatch(addr[0], request_id, stats)
+
+    def _note_id_mismatch(
+        self, device_ip: str, echoed_id: object, stats: dict[str, Any]
+    ) -> None:
+        """Record a reply whose id matches no outstanding request.
+
+        Some firmwares echo only the low 16 bits of the request id, so a
+        request above 65535 is answered but the reply is dropped as
+        unmatched. Recognising that pair turns "the device is silent" into
+        a concrete protocol finding instead of a guess.
+        """
+        sent_id = self._last_sent_request_id.get(device_ip)
+        if (
+            not isinstance(echoed_id, int)
+            or sent_id is None
+            or sent_id <= 0xFFFF
+            or echoed_id != sent_id & 0xFFFF
+        ):
+            return
+        stats["id_mismatch"] += 1
+        stats["last_sent_id"] = sent_id
+        stats["last_echoed_id"] = echoed_id
+        if device_ip in self._id_mismatch_warned:
+            _LOGGER.debug(
+                "Response id %d from %s still differs from request id %d "
+                "(firmware echoes the low 16 bits only)",
+                echoed_id,
+                device_ip,
+                sent_id,
+            )
+            return
+        self._id_mismatch_warned.add(device_ip)
+        _LOGGER.warning(
+            "Response id %d from %s does not match request id %d: the "
+            "firmware echoes only the low 16 bits (0x%04X), so replies to "
+            "request ids above 65535 are dropped as unmatched. Further "
+            "mismatches from this device are logged at debug level.",
+            echoed_id,
+            device_ip,
+            sent_id,
+            echoed_id,
+        )
 
     def _ensure_watchdog(self) -> None:
         """Start the listener watchdog if it is not running.

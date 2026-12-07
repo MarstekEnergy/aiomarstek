@@ -29,6 +29,7 @@ from .const import (
     CMD_TIME_SET,
     CMD_WIFI_STATUS,
     REBOOT_TARGETS,
+    REQUEST_ID_LIMIT,
 )
 from .models import MarstekManualSlot, MarstekModeConfig
 
@@ -36,9 +37,20 @@ _request_id = 0
 
 
 def get_next_request_id() -> int:
-    """Get next request ID."""
+    """Get next request ID, wrapped where the firmware can still echo it.
+
+    A Marstek device stores the id in a 16-bit field and answers a request
+    carrying ``{"id": 68951}`` with ``{"id": 3415}`` -- the request id modulo
+    65536, result intact. The client resolves a reply by looking its id up in
+    the pending table, so an id past 65535 makes every reply look unsolicited
+    and be dropped: the device keeps answering while the client sees only
+    timeouts. Wrapping at :data:`REQUEST_ID_LIMIT` keeps the echoed id
+    matchable. The counter is only a tag, and never more than a handful of
+    requests are in flight, so reusing low ids after the wrap cannot deliver a
+    reply to the wrong waiter.
+    """
     global _request_id
-    _request_id += 1
+    _request_id = _request_id % REQUEST_ID_LIMIT + 1
     return _request_id
 
 
