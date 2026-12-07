@@ -114,6 +114,7 @@ from .models import (
     MarstekStatusNumber,
     MarstekStatusValue,
     hold_glitches,
+    normalize_ip_address,
     parse_manual_cfg,
 )
 from .udp_client import (
@@ -223,6 +224,7 @@ __all__ = [
     "get_time",
     "get_wifi_status",
     "hold_glitches",
+    "normalize_ip_address",
     "parse_manual_cfg",
     "power_versions_for",
     "reboot",

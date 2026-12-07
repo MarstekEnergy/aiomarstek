@@ -9,6 +9,7 @@ import socket
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import suppress
 from datetime import datetime
+from ipaddress import IPv4Address
 from typing import Any, Final
 
 from .command_builder import (
@@ -79,10 +80,30 @@ from .models import (
     MarstekManualSlot,
     MarstekModeConfig,
     hold_glitches,
+    normalize_ip_address,
 )
 
 _LOGGER = logging.getLogger(__name__)
 _SOCKET_FACTORY = socket.socket
+
+
+def _same_host(left: str, right: str) -> bool:
+    """Compare two addresses by value, tolerating padded or mixed forms.
+
+    A device that pads octets in its own report (``192.168.03.60``) still
+    replies from the canonical source address, so a plain string comparison
+    drops every reply. Anything that is not an IPv4 literal falls back to the
+    string comparison.
+    """
+    if left == right:
+        return True
+    try:
+        return IPv4Address(normalize_ip_address(left)) == IPv4Address(
+            normalize_ip_address(right)
+        )
+    except ValueError:
+        return False
+
 
 # Which monotonic counters a component reports, and the reply field carrying
 # each one. Only a counter whose component answered *and* whose field is
@@ -488,6 +509,10 @@ class MarstekUDPClient:
         quiet_on_timeout: bool = False,
     ) -> dict[str, Any]:
         """Send unicast request and wait for response."""
+        # Normalize before the address becomes a target, a quiet-period key and
+        # the expected reply source. Firmware that pads octets over Ethernet
+        # otherwise fails to resolve on musl and never matches the reply.
+        target_ip = normalize_ip_address(target_ip)
         if not self._socket:
             await self.async_setup()
         self._ensure_watchdog()
@@ -673,7 +698,7 @@ class MarstekUDPClient:
             # success. The entry is left in place for a legitimate reply.
             # Source verification can be disabled for loopback tests or
             # NAT setups that rewrite the source address.
-            if self._verify_source_ip and addr[0] != expected_source:
+            if self._verify_source_ip and not _same_host(addr[0], expected_source):
                 _LOGGER.warning(
                     "Dropping unicast response %d from %s:%d: expected %s",
                     request_id,
@@ -709,7 +734,7 @@ class MarstekUDPClient:
                 candidates = [
                     rid
                     for rid, (_fut, src) in self._pending_requests.items()
-                    if src == addr[0]
+                    if _same_host(src, addr[0])
                 ]
             else:
                 candidates = list(self._pending_requests)
@@ -1029,6 +1054,7 @@ class MarstekUDPClient:
         before every one of them has finished: each pause adds one, each
         resume removes one, and polling only resumes when the count hits 0.
         """
+        device_ip = normalize_ip_address(device_ip)
         async with self._polling_lock:
             self._polling_pause_count[device_ip] = (
                 self._polling_pause_count.get(device_ip, 0) + 1
@@ -1041,6 +1067,7 @@ class MarstekUDPClient:
 
     async def resume_polling(self, device_ip: str) -> None:
         """Resume polling for a specific device."""
+        device_ip = normalize_ip_address(device_ip)
         async with self._polling_lock:
             current = self._polling_pause_count.get(device_ip, 0)
             if current <= 1:
@@ -1056,7 +1083,7 @@ class MarstekUDPClient:
 
     def is_polling_paused(self, device_ip: str) -> bool:
         """Check if polling is paused for a specific device."""
-        return self._polling_pause_count.get(device_ip, 0) > 0
+        return self._polling_pause_count.get(normalize_ip_address(device_ip), 0) > 0
 
     async def send_request_with_polling_control(
         self,
@@ -1181,6 +1208,7 @@ class MarstekUDPClient:
 
         See ``_get_device_status_unlocked`` for the per-request behaviour.
         """
+        device_ip = normalize_ip_address(device_ip)
         async with self._device_status_lock(device_ip):
             if self.is_polling_paused(device_ip):
                 _LOGGER.debug(
@@ -1995,6 +2023,7 @@ class MarstekUDPClient:
         self, device_ip: str, *, port: int | None = None, timeout: float = 5.0
     ) -> MarstekDeviceInfo:
         """Fetch device information from a specific host."""
+        device_ip = normalize_ip_address(device_ip)
         response = await self.send_request(
             discover(), device_ip, target_port=port, timeout=timeout
         )

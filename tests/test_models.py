@@ -15,6 +15,7 @@ from aiomarstek import (
     MarstekManualSlot,
     MarstekModeConfig,
     hold_glitches,
+    normalize_ip_address,
 )
 
 
@@ -404,3 +405,38 @@ def test_mode_config_accepts_valid_auto() -> None:
     """A valid auto config serializes without error."""
     config = MarstekModeConfig(mode=MODE_AUTO)
     assert config.to_payload()["mode"] == "Auto"
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [
+        ("192.168.03.60", "192.168.3.60"),
+        ("192.168.00.179", "192.168.0.179"),
+        (" 192.168.3.60 ", "192.168.3.60"),
+        # int() keeps octets decimal; octal parsing would turn 010 into 8.
+        ("192.168.010.5", "192.168.10.5"),
+        ("192.168.3.256", "192.168.3.256"),
+        ("192.168.3", "192.168.3"),
+        ("marstek.local", "marstek.local"),
+        ("", ""),
+    ],
+)
+def test_normalize_ip_address(reported: str, expected: str) -> None:
+    """Zero-padded firmware addresses are canonicalized, everything else kept."""
+    assert normalize_ip_address(reported) == expected
+
+
+def test_device_info_normalizes_zero_padded_ip() -> None:
+    """Ethernet firmware pads octets; the model must expose the real address."""
+    device = MarstekDeviceInfo.from_response(
+        {"device": "VenusE 3.0", "ip": "192.168.03.60"}
+    )
+
+    assert device.ip == "192.168.3.60"
+
+
+def test_device_info_normalizes_zero_padded_host_fallback() -> None:
+    """The requested host fallback is normalized like a reported address."""
+    device = MarstekDeviceInfo.from_response({"device": "VenusE 3.0"}, "192.168.03.60")
+
+    assert device.ip == "192.168.3.60"

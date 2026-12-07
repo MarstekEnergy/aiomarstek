@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from ipaddress import IPv4Address
 from typing import Final, TypeAlias
 
 from .const import POWER_VERSION_CODES
@@ -171,7 +172,7 @@ class MarstekDeviceInfo:
             ),
             version=_version_value(device_info.get("version", device_info.get("ver"))),
             wifi_name=_string_value(device_info.get("wifi_name")),
-            ip=_string_value(device_info.get("ip") or host),
+            ip=normalize_ip_address(_string_value(device_info.get("ip") or host)),
             wifi_mac=wifi_mac,
             ble_mac=ble_mac,
             mac=_string_value(device_info.get("mac")) or ble_mac,
@@ -949,6 +950,32 @@ def hold_glitches(
     if held:
         return replace(current, **held)
     return current
+
+
+def normalize_ip_address(value: str) -> str:
+    """Return a canonical IPv4 literal for a possibly zero-padded address.
+
+    Some firmware builds format their own address with two-digit octets over
+    Ethernet (``192.168.03.60``). That is the same host as ``192.168.3.60``
+    but not the same string: musl libc refuses to resolve the padded form and
+    a string comparison against the reply's source address never matches.
+    Canonicalizing at the model and socket boundaries keeps both consistent.
+
+    Hostnames and anything that is not a dotted-quad are returned unchanged.
+    """
+    candidate = value.strip()
+    octets = candidate.split(".")
+    if len(octets) != 4 or not all(
+        part.isascii() and part.isdigit() for part in octets
+    ):
+        return candidate
+    # int() without a base treats "03" as decimal; the device means decimal
+    # too. Parsing as octal ("03" -> 3, "010" -> 8) would silently change the
+    # address.
+    try:
+        return str(IPv4Address(".".join(str(int(part)) for part in octets)))
+    except ValueError:
+        return candidate
 
 
 def _string_value(value: object, default: str = "") -> str:

@@ -1859,3 +1859,75 @@ async def test_watchdog_rebounds_stuck_listener(
     with suppress(asyncio.CancelledError):
         await client._listen_task
     await client.async_cleanup()
+
+
+async def test_discover_devices_normalizes_a_padded_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ethernet firmware reports padded octets; discovery must expose the real IP."""
+    client = MarstekUDPClient()
+
+    async def fake_broadcast(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [{"result": _device_result(ip="192.168.03.60")}]
+
+    monkeypatch.setattr(client, "send_broadcast_request", fake_broadcast)
+
+    devices = await client.discover_devices(use_cache=False)
+
+    assert devices[0].ip == "192.168.3.60"
+
+
+async def test_padded_expected_source_accepts_canonical_reply() -> None:
+    """A reply from the canonical address matches a padded expected source."""
+    client = MarstekUDPClient()
+    future = asyncio.get_running_loop().create_future()
+    client._pending_requests[11] = (future, "192.168.03.60")
+
+    client._handle_response(
+        json.dumps({"id": 11, "result": {"ok": True}}).encode(),
+        ("192.168.3.60", 30000),
+    )
+
+    assert future.done()
+    assert future.result() == {"id": 11, "result": {"ok": True}}
+
+
+async def test_padded_expected_source_still_drops_another_host() -> None:
+    """Value comparison must not weaken the source check."""
+    client = MarstekUDPClient()
+    future = asyncio.get_running_loop().create_future()
+    client._pending_requests[12] = (future, "192.168.03.60")
+
+    client._handle_response(
+        json.dumps({"id": 12, "result": {"ok": True}}).encode(),
+        ("192.168.3.99", 30000),
+    )
+
+    assert not future.done()
+
+
+async def test_send_request_normalizes_a_padded_target() -> None:
+    """The padded form must never reach sendto or the expected source."""
+    client = MarstekUDPClient()
+    sent: list[tuple[str, int]] = []
+
+    class FakeSocket:
+        def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+            sent.append(addr)
+            request_id = json.loads(data)["id"]
+            future, _source = client._pending_requests[request_id]
+            future.set_result({"id": request_id, "result": {}})
+
+        def close(self) -> None:
+            return None
+
+    client._socket = FakeSocket()  # type: ignore[assignment]
+    client._listen_task = asyncio.create_task(asyncio.sleep(3600))
+    try:
+        response = await client.send_request('{"id": 9}', "192.168.03.60", timeout=1)
+    finally:
+        await client.async_cleanup()
+
+    assert response == {"id": 9, "result": {}}
+    assert sent == [("192.168.3.60", 30000)]
+    assert client._last_sent_request_id == {"192.168.3.60": 9}
