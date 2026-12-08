@@ -60,6 +60,7 @@ from .const import (
     DOD_MIN,
     EXTRAS_INTERVAL,
     JSON_RPC_METHOD_NOT_FOUND,
+    JSON_RPC_PARSE_ERROR,
     LISTENER_STUCK_SILENCE,
     LISTENER_WATCHDOG_INTERVAL,
     MAX_CHARGE_POWER_OPTIONS,
@@ -78,6 +79,7 @@ from .const import (
     SUPPORTED_DEVICE_TYPES,
     TRUTHY_SET_RESULTS,
     WRITE_MAX_RETRIES,
+    WRITE_RETRY_DELAY,
     power_versions_for,
 )
 from .errors import (
@@ -160,6 +162,7 @@ __all__ = [
     "FALLING_ENERGY_POLLS",
     "INVERTER_FLAGS",
     "JSON_RPC_METHOD_NOT_FOUND",
+    "JSON_RPC_PARSE_ERROR",
     "LISTENER_STUCK_SILENCE",
     "LISTENER_WATCHDOG_INTERVAL",
     "MANUAL_SET_AUTO",
@@ -193,6 +196,7 @@ __all__ = [
     "SUPPORTED_DEVICE_TYPES",
     "TRUTHY_SET_RESULTS",
     "WRITE_MAX_RETRIES",
+    "WRITE_RETRY_DELAY",
     "ZERO_SOC_POLLS",
     "MarstekDeviceInfo",
     "MarstekDeviceStatus",

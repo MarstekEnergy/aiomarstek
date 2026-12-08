@@ -34,6 +34,14 @@ CMD_TIME_SET: Final = "Time.Set"
 # firmware answers them this way instead of with a usable result.
 JSON_RPC_METHOD_NOT_FOUND: Final = -32601
 
+# JSON-RPC error code a device returns when the datagram it received was not a
+# usable request. Open API Rev 4.0 documents the accompanying status code 403
+# as "abnormal JSON message format, or UDP frame loss": the frame arrived
+# damaged or truncated, so the device never saw a valid command. The command
+# was therefore not executed and resending it is safe -- unlike -32602, which
+# means the device parsed the request and refused a parameter value.
+JSON_RPC_PARSE_ERROR: Final = -32700
+
 # Custom status codes a device may put in ``error.data`` when the method is
 # missing: Open API Rev 4.0 documents 424 ("this function is not supported")
 # and 425 ("unknown method"). Both mean the same as -32601 for capability
@@ -182,11 +190,19 @@ REQUEST_ID_LIMIT: Final = 65535
 # to its receive loop first.
 WRITE_SETTLE_MS: Final = 500
 
-# How many times a write command is retried after the device stays silent.
-# Even with the request quiet gap, a write can land unlucky and be dropped;
-# a single retry spaced by the gap recovers the common case without making a
-# one-off drop surface as a failure to automations and the UI.
-WRITE_MAX_RETRIES: Final = 1
+# How many times a write command is retried when the device stays silent or
+# answers with a parse error. Measured on Venus A v150 and Venus E 3.0 v1517:
+# even at 10 s spacing 25-33% of writes get no reply, and a further ~10% come
+# back as -32700/403 ("UDP frame loss"), so one retry does not hide the
+# device's own flakiness from automations and the UI.
+WRITE_MAX_RETRIES: Final = 2
+
+# Pause before retrying a write that the device answered with a parse error,
+# in seconds. A device ignores a request that arrives within ~0.5 s of its
+# previous reply (0/4 answered at 0.5 s, 3/3 at 0.8 s on both models), so an
+# immediate resend would be dropped and the retry wasted. 1.2 s clears that
+# window with margin and was answered 4/4 in the same test.
+WRITE_RETRY_DELAY: Final = 1.2
 
 # How often the UDP listener watchdog checks that the background receive
 # task is alive and draining the socket. A dead or stuck listener means

@@ -63,6 +63,7 @@ from .const import (
     DOD_MIN,
     EXTRAS_INTERVAL,
     JSON_RPC_METHOD_NOT_FOUND,
+    JSON_RPC_PARSE_ERROR,
     LISTENER_STUCK_SILENCE,
     LISTENER_WATCHDOG_INTERVAL,
     METHOD_MISSING_STATUS_CODES,
@@ -70,6 +71,7 @@ from .const import (
     RECV_ERROR_REBIND_THRESHOLD,
     TRUTHY_SET_RESULTS,
     WRITE_MAX_RETRIES,
+    WRITE_RETRY_DELAY,
     WRITE_SETTLE_MS,
 )
 from .models import (
@@ -141,14 +143,30 @@ class MarstekNoResponse(Exception):
 
 
 class MarstekSetError(Exception):
-    """The device did not accept a configuration command."""
+    """The device did not accept a configuration command.
 
-    def __init__(self, device_ip: str, method: str, reason: str) -> None:
+    ``code`` and ``data`` carry the JSON-RPC code and the device's own status
+    code when the device answered with an error frame, so a caller can tell a
+    retryable transport failure (``-32700``, status 403: the frame was lost or
+    damaged) from a parameter the device refused (``-32602``, status 426).
+    """
+
+    def __init__(
+        self,
+        device_ip: str,
+        method: str,
+        reason: str,
+        *,
+        code: int | None = None,
+        data: int | None = None,
+    ) -> None:
         """Initialize the error with the failing command context."""
         super().__init__(f"{method} to {device_ip} failed: {reason}")
         self.device_ip = device_ip
         self.method = method
         self.reason = reason
+        self.code = code
+        self.data = data
 
 
 class MarstekTimeError(Exception):
@@ -205,6 +223,29 @@ def _raise_for_method_not_found(
     """Raise MarstekMethodNotSupported when the firmware lacks the method."""
     if _method_missing(response):
         raise MarstekMethodNotSupported(device_ip, method)
+
+
+def _status_code(value: object) -> int | None:
+    """Read one numeric status field, tolerating a string spelling."""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _error_status(response: Mapping[str, object]) -> tuple[int | None, int | None]:
+    """Return the (code, data) of a device error reply, if it carries them.
+
+    ``code`` is the JSON-RPC code and ``data`` the device's own status code
+    (Open API Rev 4.0: 403 = abnormal JSON or UDP frame loss, 426 = the value
+    to be set is invalid). Both are None for a reply that is not an error.
+    """
+    error = response.get("error")
+    if not isinstance(error, Mapping):
+        return None, None
+    return _status_code(error.get("code")), _status_code(error.get("data"))
 
 
 def _clock_field(result: Mapping[str, object], name: str) -> int:
@@ -1597,11 +1638,12 @@ class MarstekUDPClient:
         cannot be unsent), so the device may still see the first of a burst.
 
         Each write that does run is retried ``max_retries`` times
-        (``WRITE_MAX_RETRIES`` by default) when the device stays silent; a
-        malformed or rejected response is not retried because the device
-        answered. Callers pass ``max_retries=0`` for commands that are not
-        safe to repeat -- resending an already-executed one is worse than
-        reporting a timeout.
+        (``WRITE_MAX_RETRIES`` by default) when the device stays silent or
+        answers with a parse error, which Open API Rev 4.0 documents as a lost
+        or damaged frame; a rejection of the command itself is not retried
+        because the device understood and refused it. Callers pass
+        ``max_retries=0`` for commands that are not safe to repeat -- resending
+        an already-executed one is worse than reporting a timeout.
         """
         generation = self._bump_write_generation(device_ip, method)
         async with self._write_lock(device_ip):
@@ -1650,9 +1692,16 @@ class MarstekUDPClient:
     ) -> None:
         """Run the send, retry and verify loop for a single write.
 
-        Only a silent device (timeout/OSError) is retried, up to
-        ``max_retries`` times. A response -- including a rejection -- ends the
-        loop, because the device did answer.
+        A silent device (timeout/OSError) and a parse-error reply are retried,
+        up to ``max_retries`` times: both mean the command never ran. Open API
+        Rev 4.0 documents the parse error's status code 403 as "abnormal JSON
+        message format, or UDP frame loss", so the frame was lost or damaged in
+        transit and resending it is safe. A parse-error retry waits
+        ``WRITE_RETRY_DELAY`` first, because a device ignores a request sent
+        within ~0.5 s of its previous reply. Any other answer -- an invalid
+        value (426), an unsupported method, a ``set_result`` of false -- ends
+        the loop: the device understood the command and refused it, so a resend
+        would only repeat the refusal.
         """
         for attempt in range(max_retries + 1):
             try:
@@ -1677,8 +1726,25 @@ class MarstekUDPClient:
             _raise_for_method_not_found(response, device_ip, method)
             result = response.get("result")
             if not isinstance(result, dict):
+                code, data = _error_status(response)
+                if code == JSON_RPC_PARSE_ERROR and attempt < max_retries:
+                    _LOGGER.info(
+                        "Retrying %s to %s after a parse error (status %s, "
+                        "attempt %d/%d)",
+                        method,
+                        device_ip,
+                        data,
+                        attempt + 2,
+                        max_retries + 1,
+                    )
+                    await asyncio.sleep(WRITE_RETRY_DELAY)
+                    continue
                 raise MarstekSetError(
-                    device_ip, method, "the device returned no result"
+                    device_ip,
+                    method,
+                    "the device returned no result",
+                    code=code,
+                    data=data,
                 )
             if result.get("set_result") not in TRUTHY_SET_RESULTS:
                 raise MarstekSetError(

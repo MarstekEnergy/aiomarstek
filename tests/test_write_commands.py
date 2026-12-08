@@ -10,6 +10,7 @@ import pytest
 
 from aiomarstek import (
     WRITE_MAX_RETRIES,
+    WRITE_RETRY_DELAY,
     MarstekManualSlot,
     MarstekMethodNotSupported,
     MarstekModeConfig,
@@ -22,6 +23,19 @@ from aiomarstek import (
 def _set_result_response() -> dict[str, Any]:
     """Build a set-command response with a successful set_result."""
     return {"id": 1, "src": "Venus-mac", "result": {"id": 0, "set_result": True}}
+
+
+def _parse_error_response(data: int = 403) -> dict[str, Any]:
+    """Build the error frame a device sends for a lost or damaged request.
+
+    Open API Rev 4.0 documents status 403 as "abnormal JSON message format, or
+    UDP frame loss"; the id is 0 because the device could not read it.
+    """
+    return {
+        "id": 0,
+        "src": "Venus-mac",
+        "error": {"code": -32700, "message": "Parse error", "data": data},
+    }
 
 
 @pytest.fixture
@@ -606,6 +620,100 @@ async def test_write_command_does_not_retry_rejection(
         await client.set_led("192.168.1.10", True)
 
     assert calls == 1
+
+
+async def test_write_command_retries_after_parse_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A parse error is a lost frame, so the write is resent after a pause."""
+    client = MarstekUDPClient()
+    calls = 0
+    sleeps: list[float] = []
+
+    async def fake_send_request_with_polling_control(
+        message: str, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _parse_error_response()
+        return _set_result_response()
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(
+        client,
+        "send_request_with_polling_control",
+        fake_send_request_with_polling_control,
+    )
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    await client.set_led("192.168.1.10", True)
+
+    assert calls == 2
+    assert sleeps == [pytest.approx(WRITE_RETRY_DELAY)]
+
+
+async def test_write_command_does_not_retry_invalid_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """-32602/426 means the write was parsed and a value was refused."""
+    client = MarstekUDPClient()
+    calls = 0
+
+    async def fake_send_request_with_polling_control(
+        message: str, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {
+            "id": 1,
+            "error": {"code": -32602, "message": "Invalid params", "data": 426},
+        }
+
+    monkeypatch.setattr(
+        client,
+        "send_request_with_polling_control",
+        fake_send_request_with_polling_control,
+    )
+
+    with pytest.raises(MarstekSetError) as err:
+        await client.set_led("192.168.1.10", True)
+
+    assert calls == 1
+    assert (err.value.code, err.value.data) == (-32602, 426)
+
+
+async def test_write_command_gives_up_after_parse_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write whose frames keep getting lost surfaces with the device status."""
+    client = MarstekUDPClient()
+    calls = 0
+
+    async def fake_send_request_with_polling_control(
+        message: str, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return _parse_error_response()
+
+    async def fake_sleep(delay: float) -> None:
+        """Keep the retry pause out of the test's runtime."""
+
+    monkeypatch.setattr(
+        client,
+        "send_request_with_polling_control",
+        fake_send_request_with_polling_control,
+    )
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(MarstekSetError) as err:
+        await client.set_led("192.168.1.10", True)
+
+    assert calls == WRITE_MAX_RETRIES + 1
+    assert (err.value.code, err.value.data) == (-32700, 403)
 
 
 async def test_write_skips_superseded_queued_write(
