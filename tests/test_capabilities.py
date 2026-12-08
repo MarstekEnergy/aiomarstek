@@ -123,3 +123,68 @@ async def test_time_get_method_not_found_is_recorded_and_raised() -> None:
         await client.get_device_time(DEVICE_IP)
 
     assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_TIME_GET})
+
+
+async def test_clear_unsupported_methods_forgets_the_verdicts() -> None:
+    """A firmware change drops the old verdicts so the methods are asked again."""
+    client = _client(_Replies({"error": {"code": -32601}}))
+    await client._async_query_component("{}", DEVICE_IP, "Sys.GetInfo", timeout=1.0)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({"Sys.GetInfo"})
+
+    client.clear_unsupported_methods(DEVICE_IP)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
+    # Another device's verdicts are not touched by one clear.
+    client._mark_method_unsupported("192.168.1.11", "Err.Get")
+    client.clear_unsupported_methods(DEVICE_IP)
+    assert client.unsupported_methods("192.168.1.11") == frozenset({"Err.Get"})
+
+
+def test_clear_unsupported_methods_is_a_no_op_without_verdicts() -> None:
+    """Clearing a device that never rejected anything is safe."""
+    client = MarstekUDPClient()
+
+    client.clear_unsupported_methods(DEVICE_IP)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+
+async def test_clearing_reopens_the_probe_on_the_next_status_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real contract: a cleared method is actually asked again.
+
+    ``clear_unsupported_methods`` is only useful if the status round stops
+    skipping the method. This drives the round itself and reads the request
+    list, so it fails if the skip is keyed off anything other than the set.
+    """
+    client = MarstekUDPClient()
+    asked: list[str] = []
+
+    async def fake_send_request(*args: Any, **_kwargs: Any) -> dict[str, Any]:
+        method = json.loads(args[0])["method"]
+        asked.append(method)
+        if method == "Sys.GetInfo":
+            return {"error": {"code": -32601, "message": "Method not found"}}
+        return {"result": {"mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    await client.get_device_status(
+        DEVICE_IP, delay_ms=0, include_pv=False, force_extras=True
+    )
+    assert "Sys.GetInfo" in asked
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({"Sys.GetInfo"})
+
+    asked.clear()
+    await client.get_device_status(
+        DEVICE_IP, delay_ms=0, include_pv=False, force_extras=True
+    )
+    assert "Sys.GetInfo" not in asked, "a marked method must be skipped"
+
+    client.clear_unsupported_methods(DEVICE_IP)
+    asked.clear()
+    await client.get_device_status(
+        DEVICE_IP, delay_ms=0, include_pv=False, force_extras=True
+    )
+    assert "Sys.GetInfo" in asked, "the next round must probe it again"

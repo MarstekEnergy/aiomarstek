@@ -426,6 +426,24 @@ class MarstekUDPClient:
         """
         return frozenset(self._unsupported_methods.get(device_ip, ()))
 
+    def clear_unsupported_methods(self, device_ip: str) -> None:
+        """Forget every "method not found" verdict for one device.
+
+        The verdicts describe the firmware that answered at the time, so a
+        caller that knows the firmware changed (for example after the user
+        restarted a unit known to have been upgraded) must drop them: the unit
+        may now answer methods it used to reject, but the client never asks a
+        marked method again on its own. The next status round probes the
+        optional components from scratch.
+
+        A no-op when nothing was marked, so it is safe to call unconditionally.
+        """
+        if self._unsupported_methods.pop(device_ip, None) is not None:
+            _LOGGER.debug(
+                "Cleared the unsupported-method verdicts for %s after a firmware change",
+                device_ip,
+            )
+
     def _record_response(
         self, device_ip: str, method: str, result: dict[str, Any]
     ) -> None:
