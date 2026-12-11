@@ -88,10 +88,13 @@ SUPPORTED_DEVICE_TYPES: Final[frozenset[str]] = frozenset(
         "VNSD-0",
         "VenusD",
         "Venus D",
-        # Venus C and Venus E mini are intentionally excluded: their feature
-        # sets differ from the supported models (the C series power versions
-        # are unconfirmed) and they will be added once verified on real
-        # hardware.
+        # Venus E mini
+        "VNSEMINI-0",
+        "VenusEmini",
+        "Venus E mini",
+        # Venus C is intentionally excluded: its feature set differs from the
+        # supported models (the C series power versions are unconfirmed) and it
+        # will be added once verified on real hardware.
     }
 )
 
@@ -110,6 +113,7 @@ MAX_CHARGE_POWER_OPTIONS: Final = (800, 2500)
 #   1200 / 1500 W -> Venus A
 #   2200 W        -> Venus D
 #   2500 W        -> Venus E
+#   1500 W        -> Venus E mini (0.8 kW default, 1.5 kW premium configuration)
 # 800 W is the documented baseline for all models. Models not listed here
 # accept the full option set and let the device reject unknown values.
 POWER_VERSIONS_BY_TYPE: Final[dict[str, tuple[int, ...]]] = {
@@ -124,6 +128,9 @@ POWER_VERSIONS_BY_TYPE: Final[dict[str, tuple[int, ...]]] = {
     "VenusE 3.0": (800, 2500),
     "Venus E 3.0": (800, 2500),
     "Venus E": (800, 2500),
+    "VNSEMINI-0": (800, 1500),
+    "VenusEmini": (800, 1500),
+    "Venus E mini": (800, 1500),
 }
 
 
