@@ -24,23 +24,23 @@ def test_command_methods() -> None:
     assert const.CMD_PV_GET_STATUS == "PV.GetStatus"
 
 
-def test_venusc_is_not_supported() -> None:
-    """Venus C is excluded until confirmed on real hardware."""
+def test_venusc_and_mini_are_not_supported() -> None:
+    """Venus C and Venus E mini are excluded until confirmed on real hardware."""
     for excluded in (
         "VenusC",
         "Venus C",
+        "VNSEM-0",
+        "VenusEm",
+        "Venus E mini",
+        "VenusEmini",
     ):
         assert excluded not in const.SUPPORTED_DEVICE_TYPES, (
             f"{excluded} must not be in the supported set yet"
         )
-    # The supported set covers Venus E / A / D / E mini.
+    # The supported set still covers Venus E / A / D.
     assert "VNSE3-0" in const.SUPPORTED_DEVICE_TYPES
     assert "VNSA-0" in const.SUPPORTED_DEVICE_TYPES
     assert "VNSD-0" in const.SUPPORTED_DEVICE_TYPES
-    assert "VNSEM-0" in const.SUPPORTED_DEVICE_TYPES
-    assert "VNSEMINI-0" in const.SUPPORTED_DEVICE_TYPES
-    assert "VenusEmini" in const.SUPPORTED_DEVICE_TYPES
-    assert "Venus E mini" in const.SUPPORTED_DEVICE_TYPES
 
 
 def test_power_versions_for_venus_a() -> None:
@@ -58,14 +58,6 @@ def test_power_versions_for_venus_d() -> None:
 def test_power_versions_for_venus_e() -> None:
     """Venus E exposes the documented 800/2500 W versions."""
     assert const.power_versions_for("VNSE3-0") == (800, 2500)
-
-
-def test_power_versions_for_venus_e_mini() -> None:
-    """Venus E mini exposes the 800 W baseline and 1500 W premium tier."""
-    assert const.power_versions_for("VNSEM-0") == (800, 1500)
-    assert const.power_versions_for("VNSEMINI-0") == (800, 1500)
-    assert const.power_versions_for("VenusEmini") == (800, 1500)
-    assert const.power_versions_for("Venus E mini") == (800, 1500)
 
 
 def test_power_versions_for_unknown_model_falls_back() -> None:
