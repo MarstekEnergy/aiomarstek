@@ -37,6 +37,7 @@ def test_venusc_is_not_supported() -> None:
     assert "VNSE3-0" in const.SUPPORTED_DEVICE_TYPES
     assert "VNSA-0" in const.SUPPORTED_DEVICE_TYPES
     assert "VNSD-0" in const.SUPPORTED_DEVICE_TYPES
+    assert "VNSEM-0" in const.SUPPORTED_DEVICE_TYPES
     assert "VNSEMINI-0" in const.SUPPORTED_DEVICE_TYPES
     assert "VenusEmini" in const.SUPPORTED_DEVICE_TYPES
     assert "Venus E mini" in const.SUPPORTED_DEVICE_TYPES
@@ -61,6 +62,7 @@ def test_power_versions_for_venus_e() -> None:
 
 def test_power_versions_for_venus_e_mini() -> None:
     """Venus E mini exposes the 800 W baseline and 1500 W premium tier."""
+    assert const.power_versions_for("VNSEM-0") == (800, 1500)
     assert const.power_versions_for("VNSEMINI-0") == (800, 1500)
     assert const.power_versions_for("VenusEmini") == (800, 1500)
     assert const.power_versions_for("Venus E mini") == (800, 1500)

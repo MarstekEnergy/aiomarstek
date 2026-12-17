@@ -88,7 +88,9 @@ SUPPORTED_DEVICE_TYPES: Final[frozenset[str]] = frozenset(
         "VNSD-0",
         "VenusD",
         "Venus D",
-        # Venus E mini
+        # Venus E mini: the Open API reports "VNSEM-0" (firmware 301/309),
+        # while cloud metadata uses the VNSEMINI-0 model code.
+        "VNSEM-0",
         "VNSEMINI-0",
         "VenusEmini",
         "Venus E mini",
@@ -128,6 +130,7 @@ POWER_VERSIONS_BY_TYPE: Final[dict[str, tuple[int, ...]]] = {
     "VenusE 3.0": (800, 2500),
     "Venus E 3.0": (800, 2500),
     "Venus E": (800, 2500),
+    "VNSEM-0": (800, 1500),
     "VNSEMINI-0": (800, 1500),
     "VenusEmini": (800, 1500),
     "Venus E mini": (800, 1500),
