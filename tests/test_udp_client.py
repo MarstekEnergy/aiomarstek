@@ -20,6 +20,7 @@ from aiomarstek import (
     discover,
     get_es_status,
 )
+from aiomarstek.const import METHOD_REJECTION_THRESHOLD
 
 
 def _device_result(**overrides: Any) -> dict[str, Any]:
@@ -563,8 +564,92 @@ async def test_is_pv_status_supported_reflects_device_capability(
     assert client.is_pv_status_supported("192.168.1.10") is True
 
     pv_answer = False
-    await client.get_device_status("192.168.1.10", delay_ms=0)
+    for _ in range(METHOD_REJECTION_THRESHOLD):
+        await client.get_device_status("192.168.1.10", delay_ms=0)
     assert client.is_pv_status_supported("192.168.1.10") is False
+
+
+async def test_stray_pv_rejection_keeps_pv_polling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One PV.GetStatus rejection from a PV device does not stop PV polling."""
+    client = MarstekUDPClient()
+    pv_replies: list[dict[str, Any]] = [
+        {"result": {"pv1_power": 10}},
+        {"error": {"code": -32601}},
+        {"result": {"pv1_power": 30}},
+    ]
+
+    async def fake_send_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if json.loads(args[0])["method"] == "PV.GetStatus":
+            return pv_replies.pop(0)
+        return {"result": {"bat_soc": 90, "mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    for _ in range(3):
+        await client.get_device_status("192.168.1.10", delay_ms=0)
+        assert client.is_pv_status_supported("192.168.1.10") is True
+
+    assert pv_replies == []
+    assert client.unsupported_methods("192.168.1.10") == frozenset()
+
+
+async def test_pv_recovers_after_a_run_of_rejections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PV device stays polled while PV is listed, and recovers."""
+    client = MarstekUDPClient()
+    rejection = {"error": {"code": -32601}}
+    pv_replies: list[dict[str, Any]] = [
+        {"result": {"pv1_power": 10}},
+        *[rejection] * METHOD_REJECTION_THRESHOLD,
+        {"result": {"pv1_power": 30}},
+    ]
+
+    async def fake_send_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if json.loads(args[0])["method"] == "PV.GetStatus":
+            return pv_replies.pop(0)
+        return {"result": {"bat_soc": 90, "mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD + 1):
+        await client.get_device_status("192.168.1.10", delay_ms=0)
+    assert client.is_pv_status_supported("192.168.1.10") is False
+    assert client.unsupported_methods("192.168.1.10") == frozenset({"PV.GetStatus"})
+
+    status = await client.get_device_status("192.168.1.10", delay_ms=0)
+
+    assert pv_replies == []
+    assert status.pv1_power == 30
+    assert client.is_pv_status_supported("192.168.1.10") is True
+    assert client.unsupported_methods("192.168.1.10") == frozenset()
+
+
+async def test_clear_asks_a_rejected_pv_method_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a clear, PV.GetStatus is asked again although it never answered."""
+    client = MarstekUDPClient()
+    methods: list[str] = []
+
+    async def fake_send_request(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        methods.append(json.loads(args[0])["method"])
+        if methods[-1] == "PV.GetStatus":
+            return {"error": {"code": -32601}}
+        return {"result": {"bat_soc": 90, "mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    for _ in range(2):
+        await client.get_device_status("192.168.1.10", delay_ms=0)
+    assert methods.count("PV.GetStatus") == 1
+
+    client.clear_unsupported_methods("192.168.1.10")
+    await client.get_device_status("192.168.1.10", delay_ms=0)
+
+    assert methods.count("PV.GetStatus") == 2
 
 
 async def test_get_device_status_throttles_extras(

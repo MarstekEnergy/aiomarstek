@@ -8,14 +8,19 @@ from typing import Any
 import pytest
 
 from aiomarstek import (
+    CMD_BATTERY_STATUS,
     CMD_DOD_SET,
     CMD_SYS_REBOOT,
     CMD_TIME_GET,
     MarstekMethodNotSupported,
     MarstekUDPClient,
 )
+from aiomarstek.const import METHOD_REJECTION_THRESHOLD
 
 DEVICE_IP = "192.168.1.10"
+OTHER_IP = "192.168.1.11"
+ANSWER = {"result": {"soc": 90}}
+REJECTION = {"error": {"code": -32601, "message": "Method not found"}}
 
 
 class _Replies:
@@ -50,6 +55,13 @@ def _client(replies: _Replies) -> MarstekUDPClient:
         replies.send_request_with_polling_control
     )
     return client
+
+
+async def _query(client: MarstekUDPClient, device_ip: str = DEVICE_IP) -> None:
+    """Ask one device for its battery status, using its next scripted reply."""
+    await client._async_query_component(
+        "{}", device_ip, CMD_BATTERY_STATUS, timeout=1.0
+    )
 
 
 async def test_status_query_with_method_not_found_is_recorded() -> None:
@@ -188,3 +200,166 @@ async def test_clearing_reopens_the_probe_on_the_next_status_round(
         DEVICE_IP, delay_ms=0, include_pv=False, force_extras=True
     )
     assert "Sys.GetInfo" in asked, "the next round must probe it again"
+
+
+async def test_stray_rejection_does_not_disable_a_method_that_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One "method not found" from a working method is asked again next poll."""
+    client = MarstekUDPClient()
+    battery = _Replies(
+        {"result": {"bat_temp": 20}}, REJECTION, {"result": {"bat_temp": 25}}
+    )
+
+    async def fake_send_request(*args: Any, **_kwargs: Any) -> dict[str, Any]:
+        if json.loads(args[0])["method"] == CMD_BATTERY_STATUS:
+            return await battery.send_request(args[0])
+        return {"result": {"mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    temperatures = []
+    for _ in range(3):
+        status = await client.get_device_status(DEVICE_IP, delay_ms=0, include_pv=False)
+        temperatures.append(status.battery_temperature)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    assert len(battery.messages) == 3
+    assert temperatures == [20, 20, 25]
+
+
+async def test_repeated_rejections_mark_a_method_that_answered() -> None:
+    """A method that keeps being rejected is reported as unsupported."""
+    client = _client(_Replies(ANSWER, *[REJECTION] * METHOD_REJECTION_THRESHOLD))
+    await _query(client)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD - 1):
+        await _query(client)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    await _query(client)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_BATTERY_STATUS})
+
+
+async def test_an_answer_restarts_the_rejection_count() -> None:
+    """Only rejections in a row count against a method."""
+    almost = [REJECTION] * (METHOD_REJECTION_THRESHOLD - 1)
+    replies = _Replies(ANSWER, *almost, ANSWER, *almost)
+    client = _client(replies)
+
+    while replies.responses:
+        await _query(client)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+
+async def test_silence_does_not_restart_the_rejection_count() -> None:
+    """A timeout between rejections is neither an answer nor a rejection."""
+    replies = _Replies(ANSWER, REJECTION, TimeoutError(), REJECTION, REJECTION)
+    client = _client(replies)
+
+    while replies.responses:
+        await _query(client)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_BATTERY_STATUS})
+
+
+async def test_clear_also_forgets_that_a_method_answered() -> None:
+    """After a clear the first rejection rules the method out again."""
+    client = _client(_Replies(ANSWER, REJECTION))
+    await _query(client)
+
+    client.clear_unsupported_methods(DEVICE_IP)
+    await _query(client)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_BATTERY_STATUS})
+
+
+async def test_rejection_counts_are_per_device() -> None:
+    """One device's answer does not protect the method on another."""
+    client = _client(_Replies(ANSWER, REJECTION, REJECTION))
+    await _query(client)
+
+    await _query(client, OTHER_IP)
+    await _query(client)
+
+    assert client.unsupported_methods(OTHER_IP) == frozenset({CMD_BATTERY_STATUS})
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+
+async def test_write_that_worked_before_is_not_listed_after_one_rejection() -> None:
+    """The write still raises, but one rejection does not disable it."""
+    client = _client(_Replies({"result": {"set_result": True}}, REJECTION))
+    await client.set_dod(DEVICE_IP, 60)
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.set_dod(DEVICE_IP, 60)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+
+async def test_method_recovers_after_a_run_of_rejections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A method that once answered stays polled while listed, and is unlisted."""
+    client = MarstekUDPClient()
+    battery = _Replies(
+        {"result": {"bat_temp": 20}},
+        *[REJECTION] * METHOD_REJECTION_THRESHOLD,
+        {"result": {"bat_temp": 25}},
+    )
+
+    async def fake_send_request(*args: Any, **_kwargs: Any) -> dict[str, Any]:
+        if json.loads(args[0])["method"] == CMD_BATTERY_STATUS:
+            return await battery.send_request(args[0])
+        return {"result": {"mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    async def poll() -> Any:
+        return await client.get_device_status(DEVICE_IP, delay_ms=0, include_pv=False)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD + 1):
+        await poll()
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_BATTERY_STATUS})
+
+    status = await poll()
+
+    assert len(battery.messages) == METHOD_REJECTION_THRESHOLD + 2
+    assert status.battery_temperature == 25
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+
+async def test_never_answered_method_is_not_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A method rejected before it ever answered is listed and left alone."""
+    client = MarstekUDPClient()
+    asked: list[str] = []
+
+    async def fake_send_request(*args: Any, **_kwargs: Any) -> dict[str, Any]:
+        method = json.loads(args[0])["method"]
+        asked.append(method)
+        if method == CMD_BATTERY_STATUS:
+            return REJECTION
+        return {"result": {"mode": 0}}
+
+    monkeypatch.setattr(client, "send_request", fake_send_request)
+
+    for _ in range(3):
+        await client.get_device_status(DEVICE_IP, delay_ms=0, include_pv=False)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_BATTERY_STATUS})
+
+    assert asked.count(CMD_BATTERY_STATUS) == 1
+
+
+async def test_write_accepted_later_is_no_longer_listed() -> None:
+    """A write rejected first and accepted later is taken off the list."""
+    client = _client(_Replies(REJECTION, {"result": {"set_result": True}}))
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.set_dod(DEVICE_IP, 60)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_DOD_SET})
+
+    await client.set_dod(DEVICE_IP, 60)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset()
