@@ -48,6 +48,11 @@ JSON_RPC_PARSE_ERROR: Final = -32700
 # purposes; every other code stays a transient or parameter error.
 METHOD_MISSING_STATUS_CODES: Final = frozenset({424, 425})
 
+# Rejections in a row after which a method that has answered before is reported
+# as unsupported; it is still polled. A method that never answered is reported,
+# and no longer polled, after its first rejection.
+METHOD_REJECTION_THRESHOLD: Final = 3
+
 # Time.Get is a status query, so a clock read must not hold a poll round for
 # longer than one of the library's own status requests.
 CLOCK_READ_TIMEOUT: Final = 2.5

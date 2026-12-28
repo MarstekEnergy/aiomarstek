@@ -67,6 +67,7 @@ from .const import (
     LISTENER_STUCK_SILENCE,
     LISTENER_WATCHDOG_INTERVAL,
     METHOD_MISSING_STATUS_CODES,
+    METHOD_REJECTION_THRESHOLD,
     POWER_VERSIONS,
     RECV_ERROR_REBIND_THRESHOLD,
     TRUTHY_SET_RESULTS,
@@ -375,6 +376,9 @@ class MarstekUDPClient:
         self._pv_status_supported: dict[str, bool] = {}
         self._last_results: dict[str, dict[str, dict[str, Any]]] = {}
         self._unsupported_methods: dict[str, set[str]] = {}
+        # Rejections since the last answer, per method; a method has an entry only
+        # after it has answered.
+        self._method_rejections: dict[str, dict[str, int]] = {}
         self._extras_age: dict[str, int] = {}
         self._last_status: dict[str, MarstekDeviceStatus] = {}
         self._zero_soc_polls: dict[str, int] = {}
@@ -417,12 +421,14 @@ class MarstekUDPClient:
     def unsupported_methods(self, device_ip: str) -> frozenset[str]:
         """Return the commands this device answered with "method not found".
 
-        A verdict is only recorded from an explicit ``-32601``/424/425 reply;
-        silence and parameter errors leave the method out of the set. The
-        answer is deterministic for the firmware, so a listed method is not
-        asked again for the lifetime of the client -- callers use this to
-        decide which optional features the firmware implements instead of
-        guessing from a version number.
+        A verdict is only recorded from explicit ``-32601``/424/425 replies:
+        the first one for a method that never answered, otherwise several in a
+        row. Silence and parameter errors leave the method out of the set. A
+        listed method that never answered is not polled again for the lifetime
+        of the client. One that once answered is still asked, and is removed
+        from the set as soon as it answers again. Callers use this to decide
+        which optional features the firmware implements instead of guessing
+        from a version number.
         """
         return frozenset(self._unsupported_methods.get(device_ip, ()))
 
@@ -432,12 +438,14 @@ class MarstekUDPClient:
         The verdicts describe the firmware that answered at the time, so a
         caller that knows the firmware changed (for example after the user
         restarted a unit known to have been upgraded) must drop them: the unit
-        may now answer methods it used to reject, but the client never asks a
-        marked method again on its own. The next status round probes the
-        optional components from scratch.
+        may now answer methods it used to reject, but on its own the client does
+        not poll a marked method again unless that method has answered before.
+        The next status round probes the optional components from scratch.
 
-        A no-op when nothing was marked, so it is safe to call unconditionally.
+        Also forgets which methods have answered, so afterwards the first
+        rejection marks a method again. Safe to call unconditionally.
         """
+        self._method_rejections.pop(device_ip, None)
         if self._unsupported_methods.pop(device_ip, None) is not None:
             _LOGGER.debug(
                 "Cleared the unsupported-method verdicts for %s after a firmware change",
@@ -1176,9 +1184,14 @@ class MarstekUDPClient:
         finally:
             await self.resume_polling(target_ip)
 
-    def _is_method_supported(self, device_ip: str, method: str) -> bool:
-        """Return whether the device answers the given method."""
-        return method not in self._unsupported_methods.get(device_ip, frozenset())
+    def _should_query_method(self, device_ip: str, method: str) -> bool:
+        """Return whether a status round should ask the device this method.
+
+        True unless the method is listed as unsupported and never answered.
+        """
+        return method not in self._unsupported_methods.get(
+            device_ip, frozenset()
+        ) or method in self._method_rejections.get(device_ip, {})
 
     def _mark_method_unsupported(self, device_ip: str, method: str) -> None:
         """Record that the device rejects the given method."""
@@ -1194,14 +1207,36 @@ class MarstekUDPClient:
         method: str,
         response: Mapping[str, object],
     ) -> None:
-        """Record a "method not found" reply from any request path.
+        """Record a reply from any request path for method-support tracking.
 
         Status queries, writes and Time.* all go through this, so the
         unsupported set describes the firmware rather than just the poll
-        loop. Only an explicit reply counts; a timeout is not a verdict.
+        loop. A "method not found" reply immediately rules out a method that has
+        never answered; one that has answered before is only listed after
+        ``METHOD_REJECTION_THRESHOLD`` rejections in a row, is still asked, and
+        is removed from the list when it answers. Only an explicit reply
+        counts; a timeout is not a verdict.
         """
-        if _method_missing(response):
-            self._mark_method_unsupported(device_ip, method)
+        rejections = self._method_rejections.setdefault(device_ip, {})
+        if isinstance(response.get("result"), dict):
+            rejections[method] = 0
+            if device_ip in self._unsupported_methods:
+                self._unsupported_methods[device_ip].discard(method)
+            return
+        if not _method_missing(response):
+            return
+        if method in rejections:
+            rejections[method] += 1
+            if rejections[method] < METHOD_REJECTION_THRESHOLD:
+                _LOGGER.debug(
+                    "%s rejected %s, which it answered before (%d/%d); asking again",
+                    device_ip,
+                    method,
+                    rejections[method],
+                    METHOD_REJECTION_THRESHOLD,
+                )
+                return
+        self._mark_method_unsupported(device_ip, method)
 
     async def _async_query_component(
         self,
@@ -1215,8 +1250,10 @@ class MarstekUDPClient:
         """Send a status query and return its result.
 
         Returns None when the device stays silent or answers with a JSON-RPC
-        error; a "method not found" error also marks the method as
-        unsupported so it is not queried again.
+        error. A "method not found" error also marks the method as unsupported:
+        on the first such reply if the method never answered, in which case it
+        is not queried again, otherwise only after several in a row, in which
+        case it is still queried and unmarked once it answers.
         """
         try:
             response = await self.send_request(
@@ -1228,9 +1265,9 @@ class MarstekUDPClient:
             )
         except (TimeoutError, OSError):
             return None
+        self._note_method_result(device_ip, method, response)
         result = response.get("result")
         if not isinstance(result, dict):
-            self._note_method_result(device_ip, method, response)
             return None
         self._record_response(device_ip, method, result)
         return result
@@ -1402,7 +1439,7 @@ class MarstekUDPClient:
 
         async def em_status_request() -> None:
             nonlocal result_data, answered
-            if not self._is_method_supported(device_ip, CMD_EM_STATUS):
+            if not self._should_query_method(device_ip, CMD_EM_STATUS):
                 return
             result = await self._async_query_component(
                 get_em_status(0),
@@ -1421,7 +1458,7 @@ class MarstekUDPClient:
             nonlocal result_data, answered
             if not include_battery:
                 return
-            if not self._is_method_supported(device_ip, CMD_BATTERY_STATUS):
+            if not self._should_query_method(device_ip, CMD_BATTERY_STATUS):
                 return
             result = await self._async_query_component(
                 get_battery_status(0),
@@ -1438,7 +1475,9 @@ class MarstekUDPClient:
 
         async def pv_status_request() -> None:
             nonlocal result_data, answered
-            if not include_pv or self._pv_status_supported.get(device_ip) is False:
+            if not include_pv or not self._should_query_method(
+                device_ip, CMD_PV_GET_STATUS
+            ):
                 return
             try:
                 pv_status_result = await self.send_request(
@@ -1449,11 +1488,11 @@ class MarstekUDPClient:
                 )
             except (TimeoutError, OSError):
                 return
+            self._note_method_result(device_ip, CMD_PV_GET_STATUS, pv_status_result)
             pv_data = pv_status_result.get("result")
             if not isinstance(pv_data, dict):
-                if _method_missing(pv_status_result):
+                if CMD_PV_GET_STATUS in self._unsupported_methods.get(device_ip, ()):
                     self._pv_status_supported[device_ip] = False
-                    self._mark_method_unsupported(device_ip, CMD_PV_GET_STATUS)
                 return
             self._pv_status_supported[device_ip] = True
             self._record_response(device_ip, CMD_PV_GET_STATUS, pv_data)
@@ -1473,7 +1512,7 @@ class MarstekUDPClient:
                     await delay(delay_ms)
                 queried = True
 
-            if self._is_method_supported(device_ip, CMD_WIFI_STATUS):
+            if self._should_query_method(device_ip, CMD_WIFI_STATUS):
                 await spacing()
                 result = await self._async_query_component(
                     get_wifi_status(0),
@@ -1485,7 +1524,7 @@ class MarstekUDPClient:
                 if result is not None:
                     answered = True
                     result_data = result_data.with_wifi_status_response(result)
-            if self._is_method_supported(device_ip, CMD_BLE_STATUS):
+            if self._should_query_method(device_ip, CMD_BLE_STATUS):
                 await spacing()
                 result = await self._async_query_component(
                     get_ble_status(0),
@@ -1497,7 +1536,7 @@ class MarstekUDPClient:
                 if result is not None:
                     answered = True
                     result_data = result_data.with_ble_status_response(result)
-            if self._is_method_supported(device_ip, CMD_ENERGY_DATA):
+            if self._should_query_method(device_ip, CMD_ENERGY_DATA):
                 await spacing()
                 result = await self._async_query_component(
                     get_energy_data(0),
@@ -1510,7 +1549,7 @@ class MarstekUDPClient:
                     answered = True
                     mark_fresh(CMD_ENERGY_DATA, result)
                     result_data = result_data.with_energy_response(result)
-            if self._is_method_supported(device_ip, CMD_SYS_INFO):
+            if self._should_query_method(device_ip, CMD_SYS_INFO):
                 await spacing()
                 result = await self._async_query_component(
                     get_sys_info(0),
@@ -1522,7 +1561,7 @@ class MarstekUDPClient:
                 if result is not None:
                     answered = True
                     result_data = result_data.with_sys_info_response(result)
-            if self._is_method_supported(device_ip, CMD_ERR_GET):
+            if self._should_query_method(device_ip, CMD_ERR_GET):
                 await spacing()
                 result = await self._async_query_component(
                     get_errors(0),
@@ -1545,7 +1584,7 @@ class MarstekUDPClient:
         await em_status_request()
         await delay(delay_ms)
         await battery_status_request()
-        if include_pv and self._pv_status_supported.get(device_ip) is not False:
+        if include_pv and self._should_query_method(device_ip, CMD_PV_GET_STATUS):
             await delay(delay_ms)
             await pv_status_request()
         extras_due = include_extras and self._extras_due(device_ip)
