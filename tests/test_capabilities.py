@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -10,9 +12,13 @@ import pytest
 from aiomarstek import (
     CMD_BATTERY_STATUS,
     CMD_DOD_SET,
+    CMD_FACTORY_RESET,
     CMD_SYS_REBOOT,
     CMD_TIME_GET,
+    CMD_TIME_SET,
     MarstekMethodNotSupported,
+    MarstekSetError,
+    MarstekTimeError,
     MarstekUDPClient,
 )
 from aiomarstek.const import METHOD_REJECTION_THRESHOLD
@@ -21,6 +27,17 @@ DEVICE_IP = "192.168.1.10"
 OTHER_IP = "192.168.1.11"
 ANSWER = {"result": {"soc": 90}}
 REJECTION = {"error": {"code": -32601, "message": "Method not found"}}
+TIME_ANSWER = {
+    "result": {
+        "id": 0,
+        "year": 2026,
+        "month": 12,
+        "day": 2,
+        "hour": 12,
+        "minute": 30,
+        "second": 45,
+    }
+}
 
 
 class _Replies:
@@ -288,14 +305,145 @@ async def test_rejection_counts_are_per_device() -> None:
 
 
 async def test_write_that_worked_before_is_not_listed_after_one_rejection() -> None:
-    """The write still raises, but one rejection does not disable it."""
+    """One rejection fails that write as a normal error, not a capability verdict."""
     client = _client(_Replies({"result": {"set_result": True}}, REJECTION))
     await client.set_dod(DEVICE_IP, 60)
 
-    with pytest.raises(MarstekMethodNotSupported):
+    with pytest.raises(MarstekSetError):
         await client.set_dod(DEVICE_IP, 60)
 
     assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+
+async def test_repeated_write_rejections_mark_the_method() -> None:
+    """A write method rejected repeatedly is reported as unsupported."""
+    client = _client(
+        _Replies(
+            {"result": {"set_result": True}},
+            *[REJECTION] * METHOD_REJECTION_THRESHOLD,
+        )
+    )
+    await client.set_dod(DEVICE_IP, 60)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD - 1):
+        with pytest.raises(MarstekSetError):
+            await client.set_dod(DEVICE_IP, 60)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.set_dod(DEVICE_IP, 60)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_DOD_SET})
+
+
+async def test_time_get_that_answered_before_needs_repeated_rejections() -> None:
+    """A single rejection of a working Time.Get is not a capability verdict."""
+    client = _client(_Replies(TIME_ANSWER, *[REJECTION] * METHOD_REJECTION_THRESHOLD))
+    await client.get_device_time(DEVICE_IP)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD - 1):
+        with pytest.raises(MarstekTimeError):
+            await client.get_device_time(DEVICE_IP)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.get_device_time(DEVICE_IP)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_TIME_GET})
+
+
+async def test_time_set_that_worked_before_needs_repeated_rejections() -> None:
+    """A single rejection of a working Time.Set is a set error, not a verdict."""
+    client = _client(
+        _Replies(
+            {"result": {"set_result": True}},
+            *[REJECTION] * METHOD_REJECTION_THRESHOLD,
+        )
+    )
+    moment = datetime(2026, 12, 2, 12, 30, 45)
+    await client.set_device_time(DEVICE_IP, moment)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD - 1):
+        with pytest.raises(MarstekSetError):
+            await client.set_device_time(DEVICE_IP, moment)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.set_device_time(DEVICE_IP, moment)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_TIME_SET})
+
+
+async def test_factory_reset_missing_method_is_recorded_and_raised() -> None:
+    """A firmware without Reset.Factory is reported as not supported."""
+    client = _client(_Replies(REJECTION))
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.factory_reset(DEVICE_IP)
+
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_FACTORY_RESET})
+
+
+async def test_factory_reset_that_worked_before_needs_repeated_rejections() -> None:
+    """A single rejection of a working Reset.Factory is a set error, not a verdict."""
+    client = _client(
+        _Replies(
+            {"result": {"set_result": True}},
+            *[REJECTION] * METHOD_REJECTION_THRESHOLD,
+        )
+    )
+    await client.factory_reset(DEVICE_IP)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD - 1):
+        with pytest.raises(MarstekSetError):
+            await client.factory_reset(DEVICE_IP)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.factory_reset(DEVICE_IP)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_FACTORY_RESET})
+
+
+async def test_reboot_that_worked_before_needs_repeated_rejections() -> None:
+    """A single rejection of a working Sys.Reboot is a set error, not a verdict."""
+    client = _client(
+        _Replies(
+            {"result": {"set_result": True}},
+            *[REJECTION] * METHOD_REJECTION_THRESHOLD,
+        )
+    )
+    await client.reboot(DEVICE_IP)
+
+    for _ in range(METHOD_REJECTION_THRESHOLD - 1):
+        with pytest.raises(MarstekSetError):
+            await client.reboot(DEVICE_IP)
+        assert client.unsupported_methods(DEVICE_IP) == frozenset()
+
+    with pytest.raises(MarstekMethodNotSupported):
+        await client.reboot(DEVICE_IP)
+    assert client.unsupported_methods(DEVICE_IP) == frozenset({CMD_SYS_REBOOT})
+
+
+async def test_rejection_log_records_the_device_error_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The debug log keeps the raw error code/data for diagnosis."""
+    client = _client(_Replies(ANSWER, {"error": {"code": -32603, "data": 425}}))
+    await _query(client)
+
+    with caplog.at_level(logging.DEBUG, logger="aiomarstek.udp_client"):
+        await _query(client)
+
+    assert "error code -32603, data 425" in caplog.text
+
+
+async def test_unsupported_log_records_the_device_error_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The final verdict log keeps the raw error code/data too."""
+    client = _client(_Replies({"error": {"code": -32603, "data": 425}}))
+
+    with caplog.at_level(logging.DEBUG, logger="aiomarstek.udp_client"):
+        await _query(client)
+
+    assert "error code -32603, data 425" in caplog.text
 
 
 async def test_method_recovers_after_a_run_of_rejections(

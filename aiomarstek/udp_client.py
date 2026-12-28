@@ -218,14 +218,6 @@ def _method_missing(response: Mapping[str, object]) -> bool:
         return False
 
 
-def _raise_for_method_not_found(
-    response: Mapping[str, object], device_ip: str, method: str
-) -> None:
-    """Raise MarstekMethodNotSupported when the firmware lacks the method."""
-    if _method_missing(response):
-        raise MarstekMethodNotSupported(device_ip, method)
-
-
 def _status_code(value: object) -> int | None:
     """Read one numeric status field, tolerating a string spelling."""
     if isinstance(value, bool) or not isinstance(value, (int, str)):
@@ -443,9 +435,11 @@ class MarstekUDPClient:
         The next status round probes the optional components from scratch.
 
         Also forgets which methods have answered, so afterwards the first
-        rejection marks a method again. Safe to call unconditionally.
+        rejection marks a method again, and resets the PV.GetStatus verdict.
+        Safe to call unconditionally.
         """
         self._method_rejections.pop(device_ip, None)
+        self._pv_status_supported.pop(device_ip, None)
         if self._unsupported_methods.pop(device_ip, None) is not None:
             _LOGGER.debug(
                 "Cleared the unsupported-method verdicts for %s after a firmware change",
@@ -1193,20 +1187,33 @@ class MarstekUDPClient:
             device_ip, frozenset()
         ) or method in self._method_rejections.get(device_ip, {})
 
-    def _mark_method_unsupported(self, device_ip: str, method: str) -> None:
+    def _mark_method_unsupported(
+        self,
+        device_ip: str,
+        method: str,
+        *,
+        code: int | None = None,
+        data: int | None = None,
+    ) -> None:
         """Record that the device rejects the given method."""
         methods = self._unsupported_methods.setdefault(device_ip, set())
         if method in methods:
             return
         methods.add(method)
-        _LOGGER.debug("Method %s not supported by %s", method, device_ip)
+        _LOGGER.debug(
+            "Method %s not supported by %s (error code %s, data %s)",
+            method,
+            device_ip,
+            code,
+            data,
+        )
 
     def _note_method_result(
         self,
         device_ip: str,
         method: str,
         response: Mapping[str, object],
-    ) -> None:
+    ) -> bool:
         """Record a reply from any request path for method-support tracking.
 
         Status queries, writes and Time.* all go through this, so the
@@ -1216,27 +1223,38 @@ class MarstekUDPClient:
         ``METHOD_REJECTION_THRESHOLD`` rejections in a row, is still asked, and
         is removed from the list when it answers. Only an explicit reply
         counts; a timeout is not a verdict.
+
+        Returns True when the reply is a "method not found" verdict for the
+        method, so callers raise ``MarstekMethodNotSupported``. A rejection
+        below the threshold for a method that answered before is transient
+        and returns False, so the caller reports an ordinary failure instead.
         """
-        rejections = self._method_rejections.setdefault(device_ip, {})
         if isinstance(response.get("result"), dict):
-            rejections[method] = 0
-            if device_ip in self._unsupported_methods:
-                self._unsupported_methods[device_ip].discard(method)
-            return
+            self._method_rejections.setdefault(device_ip, {})[method] = 0
+            unsupported = self._unsupported_methods.get(device_ip)
+            if unsupported is not None:
+                unsupported.discard(method)
+            return False
         if not _method_missing(response):
-            return
-        if method in rejections:
+            return False
+        rejections = self._method_rejections.get(device_ip)
+        code, data = _error_status(response)
+        if rejections is not None and method in rejections:
             rejections[method] += 1
             if rejections[method] < METHOD_REJECTION_THRESHOLD:
                 _LOGGER.debug(
-                    "%s rejected %s, which it answered before (%d/%d); asking again",
+                    "%s rejected %s, which it answered before (%d/%d, "
+                    "error code %s, data %s); asking again",
                     device_ip,
                     method,
                     rejections[method],
                     METHOD_REJECTION_THRESHOLD,
+                    code,
+                    data,
                 )
-                return
-        self._mark_method_unsupported(device_ip, method)
+                return False
+        self._mark_method_unsupported(device_ip, method, code=code, data=data)
+        return True
 
     async def _async_query_component(
         self,
@@ -1488,10 +1506,12 @@ class MarstekUDPClient:
                 )
             except (TimeoutError, OSError):
                 return
-            self._note_method_result(device_ip, CMD_PV_GET_STATUS, pv_status_result)
+            verdict = self._note_method_result(
+                device_ip, CMD_PV_GET_STATUS, pv_status_result
+            )
             pv_data = pv_status_result.get("result")
             if not isinstance(pv_data, dict):
-                if CMD_PV_GET_STATUS in self._unsupported_methods.get(device_ip, ()):
+                if verdict:
                     self._pv_status_supported[device_ip] = False
                 return
             self._pv_status_supported[device_ip] = True
@@ -1756,9 +1776,9 @@ class MarstekUDPClient:
         transit and resending it is safe. A parse-error retry waits
         ``WRITE_RETRY_DELAY`` first, because a device ignores a request sent
         within ~0.5 s of its previous reply. Any other answer -- an invalid
-        value (426), an unsupported method, a ``set_result`` of false -- ends
-        the loop: the device understood the command and refused it, so a resend
-        would only repeat the refusal.
+        value (426), a method-not-found reply, a ``set_result`` of false --
+        ends the loop: the device understood the command and refused it, or
+        reported the method missing, so a resend would only repeat it.
         """
         for attempt in range(max_retries + 1):
             try:
@@ -1779,8 +1799,8 @@ class MarstekUDPClient:
                     device_ip, method, "the device did not respond"
                 ) from err
 
-            self._note_method_result(device_ip, method, response)
-            _raise_for_method_not_found(response, device_ip, method)
+            if self._note_method_result(device_ip, method, response):
+                raise MarstekMethodNotSupported(device_ip, method)
             result = response.get("result")
             if not isinstance(result, dict):
                 code, data = _error_status(response)
@@ -2018,10 +2038,11 @@ class MarstekUDPClient:
         Raises :class:`MarstekMethodNotSupported` when the firmware does not
         implement the method (Time.Get arrived in Open API Rev 4.0),
         :class:`MarstekTimeError` when the reply cannot be used as a clock
-        reading, and ``TimeoutError``/``OSError`` when the device stays
-        silent. A silent device is logged quietly: a clock read is a status
-        query and must not spam the log of a device that is otherwise
-        polling fine.
+        reading -- including a single "method not found" reply from a device
+        that answered Time.Get before -- and ``TimeoutError``/``OSError`` when
+        the device stays silent. A silent device is logged quietly: a clock
+        read is a status query and must not spam the log of a device that is
+        otherwise polling fine.
         """
         response = await self.send_request(
             get_time(),
@@ -2030,8 +2051,8 @@ class MarstekUDPClient:
             timeout=timeout,
             quiet_on_timeout=True,
         )
-        self._note_method_result(device_ip, CMD_TIME_GET, response)
-        _raise_for_method_not_found(response, device_ip, CMD_TIME_GET)
+        if self._note_method_result(device_ip, CMD_TIME_GET, response):
+            raise MarstekMethodNotSupported(device_ip, CMD_TIME_GET)
         result = response.get("result")
         if not isinstance(result, dict):
             raise MarstekTimeError("Time.Get returned no result")
@@ -2082,6 +2103,12 @@ class MarstekUDPClient:
         therefore means "outcome unknown -- check the device", not "not
         done". Pass ``retry_on_timeout=True`` to get the generic retry
         behaviour, accepting the risk of a duplicate reset.
+
+        A rejected command raises :class:`MarstekSetError`; a "method not
+        found" reply raises :class:`MarstekMethodNotSupported` once it is a
+        capability verdict (immediately if the method never answered, after
+        ``METHOD_REJECTION_THRESHOLD`` rejections in a row if it answered
+        before).
         """
         await self._async_send_set_command(
             factory_reset_command(keep_accumulated_data),
@@ -2112,7 +2139,11 @@ class MarstekUDPClient:
         a socket or send failure raises out of ``send_request`` as
         ``OSError`` (network unreachable, bind failure, ...) and means the
         datagram may never have left, so that must not be reported as a
-        restart in progress. A reply that rejects the command still raises,
+        restart in progress. A reply that rejects the command still raises --
+        :class:`MarstekSetError` for a refusal, or
+        :class:`MarstekMethodNotSupported` once a "method not found" reply is
+        a capability verdict (immediately for a method that never answered,
+        otherwise after ``METHOD_REJECTION_THRESHOLD`` rejections in a row) --
         and the command is never retried (resending a restart is not safe to
         do blindly).
         """
@@ -2131,8 +2162,8 @@ class MarstekUDPClient:
                 )
                 return
 
-        self._note_method_result(device_ip, CMD_SYS_REBOOT, response)
-        _raise_for_method_not_found(response, device_ip, CMD_SYS_REBOOT)
+        if self._note_method_result(device_ip, CMD_SYS_REBOOT, response):
+            raise MarstekMethodNotSupported(device_ip, CMD_SYS_REBOOT)
         result = response.get("result")
         if (
             not isinstance(result, dict)

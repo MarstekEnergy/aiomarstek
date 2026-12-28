@@ -647,6 +647,7 @@ async def test_clear_asks_a_rejected_pv_method_again(
     assert methods.count("PV.GetStatus") == 1
 
     client.clear_unsupported_methods("192.168.1.10")
+    assert client.is_pv_status_supported("192.168.1.10") is None
     await client.get_device_status("192.168.1.10", delay_ms=0)
 
     assert methods.count("PV.GetStatus") == 2
